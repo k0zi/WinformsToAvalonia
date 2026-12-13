@@ -522,7 +522,7 @@ public sealed class FormMigrationPlanner
     private static IReadOnlyList<string> RemainingStatements(RewrittenBody rewrite)
     {
         if (rewrite.RemainingBody.Length == 0
-            || SyntaxFactory.ParseStatement("{\n" + rewrite.RemainingBody + "\n}") is not BlockSyntax block)
+            || BodyBlock.Parse(rewrite.RemainingBody) is not BlockSyntax block)
         {
             return [];
         }
@@ -532,7 +532,7 @@ public sealed class FormMigrationPlanner
 
     private static bool MentionsIdentifier(string code, string identifier) =>
         code.Length > 0
-        && SyntaxFactory.ParseStatement("{\n" + code + "\n}")
+        && BodyBlock.Parse(code)
             .DescendantTokens()
             .Any(t => t.IsKind(SyntaxKind.IdentifierToken) && t.ValueText == identifier);
 
@@ -931,7 +931,7 @@ public sealed class FormMigrationPlanner
 
         foreach (var body in bodies)
         {
-            foreach (var assignment in SyntaxFactory.ParseStatement("{\n" + body + "\n}")
+            foreach (var assignment in BodyBlock.Parse(body)
                          .DescendantNodes()
                          .OfType<AssignmentExpressionSyntax>())
             {
@@ -1042,7 +1042,7 @@ public sealed class FormMigrationPlanner
         foreach (var body in codeBehind.HandlerMethods.Select(h => h.BodyText)
                      .Concat(codeBehind.HelperMembers.Select(m => m.SourceText)))
         {
-            foreach (var name in SyntaxFactory.ParseStatement("{\n" + body + "\n}")
+            foreach (var name in BodyBlock.Parse(body)
                          .DescendantNodes()
                          .Select(node => node switch
                          {
@@ -1737,8 +1737,9 @@ public sealed class FormMigrationPlanner
             PropertyValue.Literal { Value: string s } => SymbolDisplay.FormatLiteral(s, quote: true),
             PropertyValue.Literal { Value: bool b } => b ? "true" : "false",
             PropertyValue.Literal { Value: int i } => i.ToString(CultureInfo.InvariantCulture),
-            PropertyValue.Literal { Value: double d } => d.ToString("R", CultureInfo.InvariantCulture),
-            PropertyValue.Literal { Value: float f } => f.ToString("R", CultureInfo.InvariantCulture) + "f",
+            // A non-finite value formats as `NaN`/`Infinity`, which is no C# literal - refused.
+            PropertyValue.Literal { Value: double d } when double.IsFinite(d) => d.ToString("R", CultureInfo.InvariantCulture),
+            PropertyValue.Literal { Value: float f } when float.IsFinite(f) => f.ToString("R", CultureInfo.InvariantCulture) + "f",
             _ => "",
         };
 
@@ -2238,7 +2239,7 @@ public sealed class FormMigrationPlanner
             return false;
         }
 
-        if (SyntaxFactory.ParseStatement("{\n" + source.BodyText + "\n}") is not BlockSyntax block
+        if (BodyBlock.Parse(source.BodyText) is not BlockSyntax block
             || block.ContainsDiagnostics)
         {
             return false;

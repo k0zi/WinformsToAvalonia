@@ -22,6 +22,6 @@ public sealed class CodeBehindExtractor
             return null;
         }
 
-        return new RawCodeBehind(primaryFilePath, File.ReadAllText(primaryFilePath));
+        return new RawCodeBehind(primaryFilePath, SourceFileReader.ReadAllText(primaryFilePath));
     }
 }

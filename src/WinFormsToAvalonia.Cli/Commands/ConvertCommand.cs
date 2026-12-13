@@ -27,6 +27,11 @@ public sealed class ConvertCommand : Command<ConvertCommandSettings>
             MappingsFile: settings.Mappings,
             Offline: settings.Offline);
 
+        if (settings.SourceEncoding is not null)
+        {
+            SourceFileReader.FallbackEncoding = SourceFileReader.ResolveEncoding(settings.SourceEncoding);
+        }
+
         var log = new ConversionLogRenderer(
             AnsiConsole.Console,
             settings.Trace ? ConversionLogLevel.Trace : settings.Verbose ? ConversionLogLevel.Detail : null);
@@ -131,7 +136,14 @@ public sealed class ConvertCommand : Command<ConvertCommandSettings>
         foreach (var skipped in solution.Skipped)
         {
             AnsiConsole.MarkupLine(
-                $"[grey]Skipped[/] {Markup.Escape(Path.GetFileName(skipped.SourceProjectPath))}: {Markup.Escape(skipped.Reason)}.");
+                $"{(skipped.Failed ? "[red]Failed[/]" : "[grey]Skipped[/]")} " +
+                $"{Markup.Escape(Path.GetFileName(skipped.SourceProjectPath))}: {Markup.Escape(skipped.Reason)}.");
+        }
+
+        if (settings.LogFile is not null)
+        {
+            WriteSolutionLogFile(settings.LogFile, solution, options, log.Entries);
+            AnsiConsole.MarkupLine($"Structured report written to [grey]{Markup.Escape(settings.LogFile)}[/].");
         }
 
         AnsiConsole.WriteLine();
@@ -148,6 +160,15 @@ public sealed class ConvertCommand : Command<ConvertCommandSettings>
                 $"Next: [grey]cd {Markup.Escape(settings.Output)} && dotnet build {Markup.Escape(solution.SolutionFileName)}[/]");
         }
 
+        // A project whose conversion threw is a failure even when its siblings converted: exiting
+        // 0 let a broken project pass a CI step that only looked at the exit code.
+        var failed = solution.Skipped.Count(s => s.Failed);
+        if (failed > 0)
+        {
+            AnsiConsole.MarkupLine($"[red]{failed} project(s) failed to convert[/] - see above.");
+            return 2;
+        }
+
         return 0;
     }
 
@@ -161,15 +182,54 @@ public sealed class ConvertCommand : Command<ConvertCommandSettings>
             dryRun = options.DryRun,
             report = result.Report,
             generatedFiles = result.Vfs.RelativePaths,
-            log = log.Select(e => new
-            {
-                elapsedMs = (long)e.Elapsed.TotalMilliseconds,
-                level = e.Level.ToString(),
-                message = e.Message,
-            }),
+            log = LogEntries(log),
         };
 
-        var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(logFilePath, json);
+        WriteJson(logFilePath, payload);
     }
+
+    /// <summary>
+    /// The solution-level counterpart of <see cref="WriteLogFile"/>: one report per converted
+    /// project, every skip with its reason, and the shared log.
+    /// </summary>
+    private static void WriteSolutionLogFile(
+        string logFilePath, SolutionConversionResult solution, ConversionOptions options, IReadOnlyList<ConversionLogEntry> log)
+    {
+        var payload = new
+        {
+            source = options.SourceProjectPath,
+            output = options.OutputDirectory,
+            dryRun = options.DryRun,
+            solutionFile = solution.SolutionFileName,
+            projects = solution.Converted.Select(p => new
+            {
+                source = p.SourceProjectPath,
+                output = p.OutputDirectory,
+                report = p.Result.Report,
+                generatedFiles = p.Result.Vfs.RelativePaths,
+            }),
+            skipped = solution.Skipped.Select(s => new
+            {
+                source = s.SourceProjectPath,
+                reason = s.Reason,
+                failed = s.Failed,
+            }),
+            log = LogEntries(log),
+        };
+
+        WriteJson(logFilePath, payload);
+    }
+
+    private static IEnumerable<object> LogEntries(IReadOnlyList<ConversionLogEntry> log) =>
+        log.Select(e => (object)new
+        {
+            elapsedMs = (long)e.Elapsed.TotalMilliseconds,
+            level = e.Level.ToString(),
+            message = e.Message,
+        });
+
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+
+    private static void WriteJson(string path, object payload) =>
+        File.WriteAllText(path, JsonSerializer.Serialize(payload, IndentedJson));
 }

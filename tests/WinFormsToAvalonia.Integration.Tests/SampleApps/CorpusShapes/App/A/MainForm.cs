@@ -16,6 +16,7 @@ namespace CorpusShapes.A
         {
             SetPattern("x");
             MessageBox.Show(pattern.Length.ToString());
+            new MainForm().Show();
         }
 
         public MainForm()

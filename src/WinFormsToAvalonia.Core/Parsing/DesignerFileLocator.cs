@@ -41,7 +41,7 @@ public sealed class DesignerFileLocator
         {
             if (!treesByFile.ContainsKey(file) && File.Exists(file))
             {
-                treesByFile[file] = CSharpSyntaxTree.ParseText(File.ReadAllText(file), path: file);
+                treesByFile[file] = CSharpSyntaxTree.ParseText(SourceFileReader.ReadAllText(file), path: file);
             }
         }
 
@@ -143,7 +143,9 @@ public sealed class DesignerFileLocator
         var baseIdentifiers = new HashSet<string>(StringComparer.Ordinal);
         var foundClass = false;
 
-        foreach (var file in files)
+        // A file the project lists but the disk does not have (a stale legacy <Compile Include>)
+        // was paired anyway, and the conversion then died reading it. It is simply not part of the group.
+        foreach (var file in files.Where(treesByFile.ContainsKey))
         {
             var isDesigner = Path.GetFileName(file).EndsWith(".Designer.cs", StringComparison.OrdinalIgnoreCase);
             if (isDesigner)

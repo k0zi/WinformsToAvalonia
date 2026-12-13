@@ -135,7 +135,7 @@ public sealed class SemanticProjectContext
                 string text;
                 try
                 {
-                    text = File.ReadAllText(file);
+                    text = SourceFileReader.ReadAllText(file);
                 }
                 catch (IOException)
                 {

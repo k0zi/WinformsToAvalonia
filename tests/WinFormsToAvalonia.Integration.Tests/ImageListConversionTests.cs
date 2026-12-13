@@ -24,10 +24,10 @@ public class ImageListConversionTests
 
             // One file per image in the list, including the one nothing references: they cannot be
             // recovered from the .resx by hand, so they are worth having on disk either way.
-            Assert.Contains("Assets/iconList_0.png", result.Vfs.RelativePaths);
-            Assert.Contains("Assets/iconList_1.png", result.Vfs.RelativePaths);
-            Assert.Contains("Assets/iconList_2.png", result.Vfs.RelativePaths);
-            Assert.DoesNotContain("Assets/iconList_3.png", result.Vfs.RelativePaths);
+            Assert.Contains("Assets/MainForm_iconList_0.png", result.Vfs.RelativePaths);
+            Assert.Contains("Assets/MainForm_iconList_1.png", result.Vfs.RelativePaths);
+            Assert.Contains("Assets/MainForm_iconList_2.png", result.Vfs.RelativePaths);
+            Assert.DoesNotContain("Assets/MainForm_iconList_3.png", result.Vfs.RelativePaths);
 
             result.Vfs.TryGetText("Views/MainView.axaml", out var axaml);
 
@@ -35,10 +35,10 @@ public class ImageListConversionTests
             // WinForms resolves it. saveMenuItem names its image by key instead, resolved through
             // the list's Images.SetKeyName calls.
             Assert.Matches(
-                """<MenuItem x:Name="openMenuItem" Header="Open">\s*<MenuItem\.Icon>\s*<Image Source="/Assets/iconList_0\.png" />""",
+                """<MenuItem x:Name="openMenuItem" Header="Open">\s*<MenuItem\.Icon>\s*<Image Source="/Assets/MainForm_iconList_0\.png" />""",
                 axaml);
             Assert.Matches(
-                """<MenuItem x:Name="saveMenuItem" Header="Save">\s*<MenuItem\.Icon>\s*<Image Source="/Assets/iconList_2\.png" />""",
+                """<MenuItem x:Name="saveMenuItem" Header="Save">\s*<MenuItem\.Icon>\s*<Image Source="/Assets/MainForm_iconList_2\.png" />""",
                 axaml);
 
             Assert.DoesNotContain(result.Report.Warnings, w => w.Contains("ImageKey", StringComparison.Ordinal));

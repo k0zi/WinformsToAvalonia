@@ -1,0 +1,10 @@
+# Every text file is LF in the repo and in the working tree, on every OS. The scaffolder's
+# raw-string templates take their line endings from how the source was checked out, so a CRLF
+# checkout used to generate files with mixed endings.
+* text=auto eol=lf
+
+*.png binary
+*.ico binary
+*.gif binary
+*.jpg binary
+*.bmp binary

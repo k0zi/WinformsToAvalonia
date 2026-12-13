@@ -24,7 +24,7 @@ dotnet test --filter "DisplayName~ConvertedFixtureProject_BuildsSuccessfullyWith
 
 # run the tool
 # --source takes a .csproj, or a .sln/.slnx to convert every WinForms project in it at once
-dotnet run --project src/WinFormsToAvalonia.Cli -- convert --source <app.csproj|app.slnx> --output ./Out [--force|--overwrite-all|--prune|--mappings <file.json>|--dry-run|--verbose|--trace|--no-fallback-controls|--skip-code-behind-comments|--with-web|--offline|--log-file <p>]
+dotnet run --project src/WinFormsToAvalonia.Cli -- convert --source <app.csproj|app.slnx> --output ./Out [--force|--overwrite-all|--prune|--mappings <file.json>|--dry-run|--verbose|--trace|--no-fallback-controls|--skip-code-behind-comments|--with-web|--offline|--source-encoding <cp>|--log-file <p>]
 dotnet run --project src/WinFormsToAvalonia.Cli -- analyze --source <app.csproj|app.slnx>
 dotnet run --project src/WinFormsToAvalonia.Cli -- list-mappings [--filter Box]
 

@@ -35,16 +35,23 @@ public enum ExistingFileStrategy
 /// Files an earlier run generated and this one no longer does, left on disk: either pruning was not
 /// asked for, or the file was edited since it was generated.
 /// </param>
+/// <param name="Failed">
+/// Files that could not be written (locked by an IDE, no permission), each with the reason. The
+/// rest of the run still lands, and the manifest keeps what it knew about these.
+/// </param>
 public sealed record WriteToDiskResult(
     IReadOnlyList<string> Written,
     IReadOnlyList<string> Unchanged,
     IReadOnlyList<string> Preserved,
     IReadOnlyList<string>? Pruned = null,
-    IReadOnlyList<string>? Orphaned = null)
+    IReadOnlyList<string>? Orphaned = null,
+    IReadOnlyList<(string Path, string Reason)>? Failed = null)
 {
     public IReadOnlyList<string> Pruned { get; } = Pruned ?? [];
 
     public IReadOnlyList<string> Orphaned { get; } = Orphaned ?? [];
+
+    public IReadOnlyList<(string Path, string Reason)> Failed { get; } = Failed ?? [];
 }
 
 /// <summary>
@@ -67,10 +74,15 @@ public sealed class VirtualFileSystem
     private readonly Dictionary<string, byte[]> _binaryFiles = new(StringComparer.Ordinal);
 
     /// <summary>Relative paths always use '/' as the separator, regardless of host OS.</summary>
+    /// <remarks>
+    /// Line endings are normalized to <c>\n</c>: the scaffolder's raw-string templates take theirs
+    /// from however the repo was checked out, and copied original code brings its own, so the same
+    /// conversion produced different bytes - and mixed endings in one file - on different machines.
+    /// </remarks>
     public void AddText(string relativePath, string content)
     {
         var normalized = Normalize(relativePath);
-        _textFiles[normalized] = content;
+        _textFiles[normalized] = NormalizeNewlines(content);
     }
 
     /// <summary>
@@ -119,13 +131,18 @@ public sealed class VirtualFileSystem
         var written = new List<string>();
         var unchanged = new List<string>();
         var preserved = new List<string>();
+        var failed = new List<(string Path, string Reason)>();
 
+        // Text is compared and hashed with line endings normalized: a generated project committed
+        // through git with autocrlf comes back as CRLF, and a byte comparison then called every
+        // single file "edited" - a *.w2a-new beside each one on the next run.
         foreach (var (relativePath, content) in _textFiles)
         {
             WriteOne(
                 rootDirectory, relativePath, existingFiles, previous.GetValueOrDefault(relativePath),
-                written, unchanged, preserved,
-                matchesDisk: path => File.ReadAllText(path) == content,
+                written, unchanged, preserved, failed,
+                matchesDisk: path => NormalizeNewlines(File.ReadAllText(path)) == content,
+                diskHash: path => TextHash(File.ReadAllText(path)),
                 write: path => File.WriteAllText(path, content));
         }
 
@@ -133,20 +150,35 @@ public sealed class VirtualFileSystem
         {
             WriteOne(
                 rootDirectory, relativePath, existingFiles, previous.GetValueOrDefault(relativePath),
-                written, unchanged, preserved,
+                written, unchanged, preserved, failed,
                 matchesDisk: path => File.ReadAllBytes(path).AsSpan().SequenceEqual(content),
+                diskHash: path => Hash(File.ReadAllBytes(path)),
                 write: path => File.WriteAllBytes(path, content));
         }
 
         var current = new SortedDictionary<string, string>(StringComparer.Ordinal);
         foreach (var (relativePath, content) in _textFiles)
         {
-            current[relativePath] = Hash(Encoding.UTF8.GetBytes(content));
+            current[relativePath] = TextHash(content);
         }
 
         foreach (var (relativePath, content) in _binaryFiles)
         {
             current[relativePath] = Hash(content);
+        }
+
+        // A file that could not be written is not what this run generated: the manifest keeps
+        // what the previous one recorded for it, or nothing.
+        foreach (var (relativePath, _) in failed)
+        {
+            if (previous.TryGetValue(relativePath, out var before))
+            {
+                current[relativePath] = before;
+            }
+            else
+            {
+                current.Remove(relativePath);
+            }
         }
 
         var pruned = new List<string>();
@@ -163,7 +195,7 @@ public sealed class VirtualFileSystem
                 continue;
             }
 
-            if (prune && Hash(File.ReadAllBytes(fullPath)) == generatedHash)
+            if (prune && (Hash(File.ReadAllBytes(fullPath)) == generatedHash || TextHash(File.ReadAllText(fullPath)) == generatedHash))
             {
                 File.Delete(fullPath);
 
@@ -189,10 +221,22 @@ public sealed class VirtualFileSystem
         WriteManifest(rootDirectory, current);
 
         return new WriteToDiskResult(
-            Ordered(written), Ordered(unchanged), Ordered(preserved), Ordered(pruned), Ordered(orphaned));
+            Ordered(written), Ordered(unchanged), Ordered(preserved), Ordered(pruned), Ordered(orphaned),
+            [.. failed.OrderBy(f => f.Path, StringComparer.Ordinal)]);
     }
 
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+
     private static string Hash(byte[] content) => Convert.ToHexString(SHA256.HashData(content));
+
+    /// <summary>
+    /// The hash of a text file as this tool would have generated it: UTF-8 without a BOM
+    /// (<see cref="File.ReadAllText(string)"/> already dropped one), <c>\n</c> line endings.
+    /// </summary>
+    private static string TextHash(string text) => Hash(Encoding.UTF8.GetBytes(NormalizeNewlines(text)));
+
+    private static string NormalizeNewlines(string text) =>
+        text.Contains('\r') ? text.Replace("\r\n", "\n").Replace('\r', '\n') : text;
 
     private static bool IsUnder(string rootDirectory, string fullPath)
     {
@@ -206,15 +250,18 @@ public sealed class VirtualFileSystem
         try
         {
             if (File.Exists(path)
-                && JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>>>(File.ReadAllText(path)) is { } manifest
-                && manifest.TryGetValue("files", out var files))
+                && JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, string>?>>(File.ReadAllText(path)) is { } manifest
+                && manifest.TryGetValue("files", out var files)
+                && files is not null)
             {
-                return files;
+                return new Dictionary<string, string>(
+                    files.Where(e => e.Value is not null), StringComparer.Ordinal);
             }
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)
         {
-            // A damaged manifest only means nothing is known to be stale - never a reason to fail.
+            // A damaged or unreadable manifest only means nothing is known to be stale - never a
+            // reason to fail.
         }
 
         return new Dictionary<string, string>(StringComparer.Ordinal);
@@ -225,7 +272,7 @@ public sealed class VirtualFileSystem
         var manifest = new Dictionary<string, SortedDictionary<string, string>> { ["files"] = files };
         File.WriteAllText(
             Path.Combine(rootDirectory, ManifestFileName),
-            JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true }) + "\n");
+            JsonSerializer.Serialize(manifest, IndentedJson) + "\n");
     }
 
     /// <summary>Removes <paramref name="directory"/> and its parents while they are empty, stopping at the root.</summary>
@@ -251,7 +298,33 @@ public sealed class VirtualFileSystem
         List<string> written,
         List<string> unchanged,
         List<string> preserved,
+        List<(string Path, string Reason)> failed,
         Func<string, bool> matchesDisk,
+        Func<string, string> diskHash,
+        Action<string> write)
+    {
+        // One locked file (an IDE holding it open) used to abort the whole write, leaving the
+        // output half-written and the manifest unsaved. It is reported and the rest still lands.
+        try
+        {
+            WriteOneCore(rootDirectory, relativePath, existingFiles, generatedBefore, written, unchanged, preserved, matchesDisk, diskHash, write);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            failed.Add((relativePath, e.Message));
+        }
+    }
+
+    private static void WriteOneCore(
+        string rootDirectory,
+        string relativePath,
+        ExistingFileStrategy existingFiles,
+        string? generatedBefore,
+        List<string> written,
+        List<string> unchanged,
+        List<string> preserved,
+        Func<string, bool> matchesDisk,
+        Func<string, string> diskHash,
         Action<string> write)
     {
         var fullPath = EnsureDirectoryFor(rootDirectory, relativePath);
@@ -261,7 +334,7 @@ public sealed class VirtualFileSystem
         // source change or an upgrade - edited or not.
         if (existingFiles == ExistingFileStrategy.Overwrite
             || !File.Exists(fullPath)
-            || (generatedBefore is not null && !matchesDisk(fullPath) && Hash(File.ReadAllBytes(fullPath)) == generatedBefore))
+            || (generatedBefore is not null && !matchesDisk(fullPath) && diskHash(fullPath) == generatedBefore))
         {
             write(fullPath);
             written.Add(relativePath);
@@ -301,6 +374,10 @@ public sealed class VirtualFileSystem
     private static string EnsureDirectoryFor(string rootDirectory, string relativePath)
     {
         var fullPath = Path.Combine(rootDirectory, relativePath.Replace('/', Path.DirectorySeparatorChar));
+        if (!IsUnder(rootDirectory, fullPath))
+        {
+            throw new InvalidOperationException($"Generated path '{relativePath}' leads outside the output directory.");
+        }
         var directory = Path.GetDirectoryName(fullPath);
         if (!string.IsNullOrEmpty(directory))
         {
@@ -310,6 +387,18 @@ public sealed class VirtualFileSystem
         return fullPath;
     }
 
+    /// <summary>
+    /// Every generated path is relative and stays inside the output root; a <c>..</c> segment can
+    /// only be a bug upstream, and is refused here rather than written wherever it leads.
+    /// </summary>
     private static string Normalize(string relativePath)
-        => relativePath.Replace('\\', '/').TrimStart('/');
+    {
+        var normalized = relativePath.Replace('\\', '/').TrimStart('/');
+        if (normalized.Split('/').Contains(".."))
+        {
+            throw new ArgumentException($"Generated path '{relativePath}' may not contain a '..' segment.", nameof(relativePath));
+        }
+
+        return normalized;
+    }
 }

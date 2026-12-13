@@ -277,6 +277,57 @@ public class VirtualFileSystemTests
         });
     }
 
+    /// <summary>
+    /// A generated project committed through git with autocrlf comes back with CRLF endings. A
+    /// byte comparison called every such file "edited", so a re-run put a *.w2a-new beside each one.
+    /// </summary>
+    [Fact]
+    public void WriteToDisk_FileOnlyDifferingInLineEndings_IsUnchangedAndStillUpdatable()
+    {
+        WithTempDir(dir =>
+        {
+            Vfs(("App.cs", "line one\nline two\n")).WriteToDisk(dir);
+            File.WriteAllText(Path.Combine(dir, "App.cs"), "line one\r\nline two\r\n");
+
+            var same = Vfs(("App.cs", "line one\nline two\n")).WriteToDisk(dir);
+            Assert.Equal(["App.cs"], same.Unchanged);
+
+            // Still "as generated" by its hash, so a changed generation updates it in place.
+            var changed = Vfs(("App.cs", "line one\nline three\n")).WriteToDisk(dir);
+            Assert.Equal(["App.cs"], changed.Written);
+            Assert.False(File.Exists(Path.Combine(dir, "App.cs" + VirtualFileSystem.GeneratedFileSuffix)));
+        });
+    }
+
+    [Fact]
+    public void AddText_NormalizesLineEndings()
+    {
+        var vfs = Vfs(("App.cs", "a\r\nb\rc\n"));
+
+        Assert.True(vfs.TryGetText("App.cs", out var content));
+        Assert.Equal("a\nb\nc\n", content);
+    }
+
+    [Fact]
+    public void AddText_ParentDirectorySegment_IsRefused()
+    {
+        Assert.Throws<ArgumentException>(() => new VirtualFileSystem().AddText("Views/../../outside.cs", ""));
+    }
+
+    /// <summary>A manifest whose file list is null is damaged, not a reason to crash the run.</summary>
+    [Fact]
+    public void WriteToDisk_ManifestWithNullFileList_IsTreatedAsEmpty()
+    {
+        WithTempDir(dir =>
+        {
+            File.WriteAllText(Path.Combine(dir, VirtualFileSystem.ManifestFileName), "{\"files\":null}");
+
+            var result = Vfs(("App.cs", "x")).WriteToDisk(dir);
+
+            Assert.Equal(["App.cs"], result.Written);
+        });
+    }
+
     private static void WithTempDir(Action<string> body)
     {
         var tempDir = Path.Combine(Path.GetTempPath(), "w2a-vfs-test-" + Guid.NewGuid());

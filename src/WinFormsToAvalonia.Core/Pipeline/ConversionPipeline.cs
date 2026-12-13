@@ -357,7 +357,7 @@ public sealed class ConversionPipeline
             // One plan per Form, shared by all three emitters, so they can never disagree about
             // where a handler ended up or which properties are bound.
             var migrationPlan = migrationPlanner.Plan(
-                formModel, codeBehindModel, formViews, pairing.Kind, carriedComponentNamespaces,
+                formModel, codeBehindModel, FormViewsVisibleFrom(formViews, pairing), pairing.Kind, carriedComponentNamespaces,
                 new ViewSurfaceContext(promotedPropertiesByArtifact[pairing.FullyQualifiedName], viewPropertiesByType),
                 // Collected just above, in this same iteration: only an icon whose file resolved
                 // reaches App.axaml, and only those get an accessor a handler could name.
@@ -595,6 +595,10 @@ public sealed class ConversionPipeline
                 options.Prune);
             preservedFiles.AddRange(writeResult.Preserved);
             LogWrite(writeResult);
+            foreach (var (path, reason) in writeResult.Failed)
+            {
+                allWarnings.Add($"'{path}' could not be written ({reason}) - close whatever holds it open and run again.");
+            }
         }
         else
         {
@@ -742,7 +746,7 @@ public sealed class ConversionPipeline
                 // file, so it takes the reader that knows that structure - and produces N assets.
                 if (propertyName == "ImageStream")
                 {
-                    ResolveImageList(control, resourceKey, entry.Value, assetsToCopy, imageListAssets, warnings);
+                    ResolveImageList(formModel, control, resourceKey, entry.Value, assetsToCopy, imageListAssets, warnings);
                     continue;
                 }
 
@@ -755,7 +759,7 @@ public sealed class ConversionPipeline
                     continue;
                 }
 
-                var assetPath = $"Assets/{control.FieldName}_{propertyName}{image.FileExtension}";
+                var assetPath = FormAssetPath(formModel, $"{control.FieldName}_{propertyName}{image.FileExtension}");
                 assetsToCopy[assetPath] = image.Bytes;
                 control.Properties[propertyName] = new PropertyValue.Literal($"/{assetPath}");
             }
@@ -782,7 +786,7 @@ public sealed class ConversionPipeline
                 continue;
             }
 
-            var assetPath = $"Assets/{formModel.ClassName}_{propertyName}{image.FileExtension}";
+            var assetPath = FormAssetPath(formModel, $"{propertyName}{image.FileExtension}");
             assetsToCopy[assetPath] = image.Bytes;
             formModel.FormProperties[propertyName] = new PropertyValue.Literal($"/{assetPath}");
         }
@@ -952,6 +956,17 @@ public sealed class ConversionPipeline
     }
 
     /// <summary>
+    /// The <c>Assets/</c> path of a file extracted from one Form's (or UserControl's) .resx.
+    /// </summary>
+    /// <remarks>
+    /// Prefixed with the owning class because every designer names its controls from the same
+    /// sequence - two Forms each with a <c>pictureBox1.Image</c> wrote one shared asset, and both
+    /// Views showed whichever Form was converted last.
+    /// </remarks>
+    private static string FormAssetPath(FormModel formModel, string fileName) =>
+        $"Assets/{formModel.ClassName}_{fileName}";
+
+    /// <summary>
     /// Unpacks one <c>ImageList.ImageStream</c> into a numbered PNG per image under
     /// <c>Assets/</c>, and remembers the list so <see cref="ResolveImageListReferences"/> can
     /// turn an <c>ImageIndex</c> into one of those paths.
@@ -963,6 +978,7 @@ public sealed class ConversionPipeline
     /// named after the field and index the original code used, is worth more than the bytes cost.
     /// </remarks>
     private static void ResolveImageList(
+        FormModel formModel,
         ControlModel control,
         string resourceKey,
         string base64,
@@ -982,7 +998,7 @@ public sealed class ConversionPipeline
         var assetPaths = new List<string>(imageList.Images.Count);
         for (var index = 0; index < imageList.Images.Count; index++)
         {
-            var assetPath = $"Assets/{control.FieldName}_{index}.png";
+            var assetPath = FormAssetPath(formModel, $"{control.FieldName}_{index}.png");
             assetsToCopy[assetPath] = imageList.Images[index];
             assetPaths.Add(assetPath);
         }
@@ -990,7 +1006,7 @@ public sealed class ConversionPipeline
         imageListAssets[control.FieldName] = assetPaths;
         warnings.Add(
             $"ImageList '{control.FieldName}': {assetPaths.Count} image(s) of {imageList.ImageWidth}x" +
-            $"{imageList.ImageHeight} were extracted to Assets/{control.FieldName}_0.png .. " +
+            $"{imageList.ImageHeight} were extracted to {assetPaths[0]} .. " +
             $"{Path.GetFileName(assetPaths[^1])}. Controls that took an image from it by ImageIndex are wired up " +
             "where Avalonia has somewhere to put one; the rest are listed separately.");
     }
@@ -1171,7 +1187,7 @@ public sealed class ConversionPipeline
 
         foreach (var pairing in pairings.Where(p => p.PrimaryFilePath is not null && File.Exists(p.PrimaryFilePath)))
         {
-            var root = CSharpSyntaxTree.ParseText(File.ReadAllText(pairing.PrimaryFilePath!)).GetRoot();
+            var root = CSharpSyntaxTree.ParseText(SourceFileReader.ReadAllText(pairing.PrimaryFilePath!)).GetRoot();
 
             var owner = root.DescendantNodes()
                 .OfType<ClassDeclarationSyntax>()
@@ -1347,12 +1363,12 @@ public sealed class ConversionPipeline
         foreach (var basePairing in bases)
         {
             inherited = _designerSyntaxWalker.Walk(
-                File.ReadAllText(basePairing.DesignerFilePath!), basePairing.DesignerFilePath!,
+                SourceFileReader.ReadAllText(basePairing.DesignerFilePath!), basePairing.DesignerFilePath!,
                 basePairing.ClassName, basePairing.Namespace, _resxReader.Read(basePairing.ResxFilePath), inherited,
                 vendors, VendorBaseOf(basePairing, allPairings, vendors) is not null);
         }
 
-        var designerContent = File.ReadAllText(pairing.DesignerFilePath!);
+        var designerContent = SourceFileReader.ReadAllText(pairing.DesignerFilePath!);
         var resx = _resxReader.Read(pairing.ResxFilePath);
         var vendorBase = VendorBaseOf(pairing, allPairings, vendors);
         var walkResult = _designerSyntaxWalker.Walk(
@@ -1437,7 +1453,7 @@ public sealed class ConversionPipeline
         // Inline lambdas become named methods first, so the analysis below sees them as the
         // handlers they are - with the same rules, and the same report, as a hand-written one.
         var primarySource = pairing.PrimaryFilePath is { } primaryPath && File.Exists(primaryPath)
-            ? File.ReadAllText(primaryPath)
+            ? SourceFileReader.ReadAllText(primaryPath)
             : null;
         var declaredMembers = DeclaredMemberNames(primarySource, pairing.ClassName);
 
@@ -1623,10 +1639,10 @@ public sealed class ConversionPipeline
         return result;
     }
 
-    /// <summary>Every member name the class's hand-written half declares - what a lifted handler must not collide with.</summary>
     /// <summary>Only the static tables matter for which overrides lift, so one registry serves every run.</summary>
     private static readonly EventMappingRegistry OverrideEventMappings = new();
 
+    /// <summary>Every member name the class's hand-written half declares - what a lifted handler must not collide with.</summary>
     private static HashSet<string> DeclaredMemberNames(string? source, string className)
     {
         var names = new HashSet<string>(StringComparer.Ordinal);
@@ -1782,22 +1798,69 @@ public sealed class ConversionPipeline
                 projectName, relativeFolder, viewClassName, windowClassName, deferredWindowEvents, eventArgsTypeNames));
     }
 
-    private static IReadOnlyDictionary<string, FormViewInfo> BuildFormViews(
+    /// <summary>Every Form resolved to the View it will be emitted as.</summary>
+    /// <remarks>
+    /// Grouped by the simple name a handler writes, because two Forms in different folders may
+    /// share one (every corpus project with an <c>A/MainForm</c> and a <c>B/MainForm</c> does).
+    /// Which of them a body means is decided per referencing Form by
+    /// <see cref="FormViewsVisibleFrom"/>; keying by the name alone let the last one win silently.
+    /// </remarks>
+    private static IReadOnlyDictionary<string, IReadOnlyList<(string? Namespace, FormViewInfo View)>> BuildFormViews(
         string projectDirectory, string projectName, IReadOnlyList<DesignerFilePairing> pairings)
     {
-        var views = new Dictionary<string, FormViewInfo>(StringComparer.Ordinal);
+        var views = new Dictionary<string, List<(string? Namespace, FormViewInfo View)>>(StringComparer.Ordinal);
 
         foreach (var pairing in pairings.Where(p => p.Kind == WinFormsArtifactKind.Form))
         {
             var relativeFolder = GetRelativeFolder(projectDirectory, pairing.DesignerFilePath!);
-
-            views[pairing.ClassName] = new FormViewInfo(
+            var view = new FormViewInfo(
                 pairing.ClassName,
                 NamingConventions.DeriveViewName(pairing.ClassName),
                 NamingConventions.NamespaceOf($"{projectName}.Views", relativeFolder));
+
+            if (!views.TryGetValue(pairing.ClassName, out var candidates))
+            {
+                views[pairing.ClassName] = candidates = [];
+            }
+
+            candidates.Add((pairing.Namespace, view));
         }
 
-        return views;
+        return views.ToDictionary(
+            kv => kv.Key,
+            kv => (IReadOnlyList<(string? Namespace, FormViewInfo View)>)kv.Value,
+            StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// The Forms a handler in <paramref name="referencing"/> can name by their simple name.
+    /// </summary>
+    /// <remarks>
+    /// A unique name is unambiguous. A shared one resolves the way C# resolves it - a type in the
+    /// referencing class's own namespace wins over everything a <c>using</c> brings in - and is
+    /// otherwise left out, so the handler stays un-migrated rather than opening the wrong View.
+    /// </remarks>
+    private static IReadOnlyDictionary<string, FormViewInfo> FormViewsVisibleFrom(
+        IReadOnlyDictionary<string, IReadOnlyList<(string? Namespace, FormViewInfo View)>> formViews,
+        DesignerFilePairing referencing)
+    {
+        var visible = new Dictionary<string, FormViewInfo>(StringComparer.Ordinal);
+        foreach (var (name, candidates) in formViews)
+        {
+            if (candidates.Count == 1)
+            {
+                visible[name] = candidates[0].View;
+                continue;
+            }
+
+            var sameNamespace = candidates.Where(c => c.Namespace == referencing.Namespace).ToList();
+            if (sameNamespace.Count == 1)
+            {
+                visible[name] = sameNamespace[0].View;
+            }
+        }
+
+        return visible;
     }
 
     /// <summary>

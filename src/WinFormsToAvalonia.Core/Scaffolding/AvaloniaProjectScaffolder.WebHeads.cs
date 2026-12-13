@@ -1,3 +1,4 @@
+using WinFormsToAvalonia.Core.Emission;
 using WinFormsToAvalonia.Core.Semantics;
 namespace WinFormsToAvalonia.Core.Scaffolding;
 
@@ -301,7 +302,7 @@ public sealed partial class AvaloniaProjectScaffolder
         }.OrderBy(p => p, StringComparer.Ordinal);
 
         return "<Solution>\n"
-            + string.Concat(paths.Select(p => $"  <Project Path=\"{p}\" />\n"))
+            + string.Concat(paths.Select(p => $"  <Project Path=\"{AxamlDocumentBuilder.Escape(p)}\" />\n"))
             + "</Solution>\n";
     }
 }

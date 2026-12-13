@@ -58,6 +58,10 @@ public sealed class ConvertCommandSettings : CommandSettings
     [Description("Never download the source project's NuGet packages from nuget.org; use only what the local NuGet cache already holds. Code calling into a package that is not found stays un-migrated.")]
     public bool Offline { get; init; }
 
+    [CommandOption("--source-encoding <ENCODING>")]
+    [Description("Code page for source files that are neither UTF-8 nor BOM-marked (older Visual Studio saved them in the machine's ANSI code page). Default windows-1252; windows-1250 for Central European text.")]
+    public string? SourceEncoding { get; init; }
+
     [CommandOption("--log-file <PATH>")]
     [Description("Write a full structured (JSON) conversion report alongside the console output, including the complete --trace log.")]
     public string? LogFile { get; init; }
@@ -75,6 +79,38 @@ public sealed class ConvertCommandSettings : CommandSettings
             return ValidationResult.Error("--output is required.");
         }
 
+        // An SDK-style project compiles every .cs under its folder: output written inside it is
+        // read back as WinForms source on the next run, and breaks the WinForms project's own build.
+        if (!WinFormsToAvalonia.Core.Parsing.SolutionReader.IsSolutionPath(Source)
+            && IsSameOrUnder(Path.GetFullPath(Output), Path.GetDirectoryName(Path.GetFullPath(Source))!))
+        {
+            return ValidationResult.Error(
+                $"Output directory '{Output}' is inside the source project's folder, where the WinForms project would " +
+                "compile the generated files as its own. Choose a folder outside it (e.g. a sibling folder).");
+        }
+
+        if (Mappings is not null && !File.Exists(Mappings))
+        {
+            return ValidationResult.Error($"Mappings file '{Mappings}' does not exist.");
+        }
+
+        if (SourceEncoding is not null)
+        {
+            try
+            {
+                WinFormsToAvalonia.Core.Parsing.SourceFileReader.ResolveEncoding(SourceEncoding);
+            }
+            catch (Exception e) when (e is ArgumentException or NotSupportedException)
+            {
+                return ValidationResult.Error($"--source-encoding '{SourceEncoding}' is not a known encoding.");
+            }
+        }
+
+        if (LogFile is not null && Path.GetDirectoryName(Path.GetFullPath(LogFile)) is { } logDirectory && !Directory.Exists(logDirectory))
+        {
+            return ValidationResult.Error($"The folder for --log-file '{LogFile}' does not exist.");
+        }
+
         if (!DryRun && Directory.Exists(Output) && Directory.EnumerateFileSystemEntries(Output).Any() && !Force)
         {
             return ValidationResult.Error(
@@ -83,5 +119,16 @@ public sealed class ConvertCommandSettings : CommandSettings
         }
 
         return ValidationResult.Success();
+    }
+
+    private static bool IsSameOrUnder(string path, string directory)
+    {
+        var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+            ? StringComparison.OrdinalIgnoreCase
+            : StringComparison.Ordinal;
+        path = Path.TrimEndingDirectorySeparator(path);
+        directory = Path.TrimEndingDirectorySeparator(directory);
+        return path.Equals(directory, comparison)
+            || path.StartsWith(directory + Path.DirectorySeparatorChar, comparison);
     }
 }

@@ -1,0 +1,5 @@
+[*.cs]
+# This tool writes C# and XAML as text, and is run on machines whose culture uses a decimal comma
+# (hu-HU, de-DE): a number formatted with the current culture is a broken literal in the generated
+# project. Every format call states its culture.
+dotnet_diagnostic.CA1305.severity = error

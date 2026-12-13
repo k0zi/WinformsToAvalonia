@@ -67,7 +67,7 @@ public static class ComponentSourceAnalyzer
 
         foreach (var path in sourcePaths)
         {
-            var root = CSharpSyntaxTree.ParseText(File.ReadAllText(path), path: path).GetRoot();
+            var root = CSharpSyntaxTree.ParseText(SourceFileReader.ReadAllText(path), path: path).GetRoot();
 
             if (root.ContainsDiagnostics)
             {

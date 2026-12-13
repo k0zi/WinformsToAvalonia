@@ -46,7 +46,7 @@ public static class MigrationBlockerClassifier
     public static string? Classify(
         string remainingBody, IReadOnlyDictionary<string, ControlModel> controls, IReadOnlySet<string> controlTypeNames)
     {
-        if (SyntaxFactory.ParseStatement("{\n" + remainingBody + "\n}") is not BlockSyntax { Statements: [var first, ..] })
+        if (BodyBlock.Parse(remainingBody) is not BlockSyntax { Statements: [var first, ..] })
         {
             return null;
         }

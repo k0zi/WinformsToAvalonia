@@ -1,0 +1,46 @@
+# Every push to main and every pull request: build warning-free, run the unit-level suites, then
+# the integration suite - which converts the fixture apps and runs `dotnet build`/`dotnet run` on
+# the generated projects. build.yml only runs on a release tag, so without this nothing checked a
+# change before it was tagged.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # Not the .slnx: building it restores Vendors.Tests, whose PackageDownload pulls the whole
+      # DevExpress and Telerik suites - hundreds of megabytes. That suite stays a local check.
+      - name: Build
+        run: |
+          dotnet build tests/WinFormsToAvalonia.Core.Tests -c Release
+          dotnet build tests/WinFormsToAvalonia.Mapping.Tests -c Release
+          dotnet build tests/WinFormsToAvalonia.Integration.Tests -c Release
+
+      - name: Core and Mapping tests
+        run: |
+          dotnet test tests/WinFormsToAvalonia.Core.Tests -c Release --no-build
+          dotnet test tests/WinFormsToAvalonia.Mapping.Tests -c Release --no-build
+
+      # WebHeadConversionBuildTests builds the browser head, which needs the wasm-tools workload -
+      # minutes to install - so those rows run locally (see CLAUDE.md) and are filtered out here.
+      - name: Integration tests
+        run: dotnet test tests/WinFormsToAvalonia.Integration.Tests -c Release --no-build --filter "FullyQualifiedName!~WebHeadConversionBuildTests"

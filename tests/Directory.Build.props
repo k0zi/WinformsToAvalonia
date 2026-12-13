@@ -1,0 +1,15 @@
+<Project>
+  <!--
+    Shared by the test projects - see src/Directory.Build.props for why this is not at the repo root.
+    There is deliberately no Directory.Packages.props here: WinFormsProjectLoader looks for the
+    nearest one above a project to resolve central package versions, and every SampleApps fixture
+    (and its copy under bin/) sits below this folder - one here would change what they convert to.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

@@ -129,7 +129,13 @@ dotnet tool install --global --add-source ./artifacts WinFormsToAvalonia
 | `--with-web` | Also generate a browser (WebAssembly) head — see [Web (WASM) head](#web-wasm-head). |
 | `--mappings <file.json>` | Say what a third-party control is (`{ "controls": { "GaugeControl": { "element": "ProgressBar" } } }`). DevExpress and Telerik need none - they are built in, see [`docs/ThirdPartyControls.md`](https://github.com/k0zi/WinformsToAvalonia/blob/main/docs/ThirdPartyControls.md). |
 | `--offline` | Never download the source project's NuGet packages from nuget.org; use only the local NuGet cache. Code calling into a package that is not found stays un-migrated. |
-| `--log-file <path>` | Also write the conversion report as JSON, with the complete `--trace` log in it. |
+| `--source-encoding <name>` | Code page for source files that are neither UTF-8 nor BOM-marked - older Visual Studio saved them in the machine's ANSI code page. Default `windows-1252`; use `windows-1250` for Central European text. |
+| `--log-file <path>` | Also write the conversion report as JSON, with the complete `--trace` log in it (one report per project for a solution). |
+
+The output folder may not be inside the source project's folder - an SDK-style project would compile
+the generated files as its own. Exit codes: `0` success, `1` nothing to convert or invalid arguments,
+`2` a solution in which at least one project failed to convert, `3` an unexpected error (`--trace`
+prints its stack trace).
 
 ## Example
 

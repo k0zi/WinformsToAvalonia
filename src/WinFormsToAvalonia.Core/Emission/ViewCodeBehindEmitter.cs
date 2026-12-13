@@ -685,10 +685,9 @@ public sealed class ViewCodeBehindEmitter
         line("    }");
     }
 
-    private static string Indent(string text, string indent) =>
-        string.Join("\n", text.Replace("\r\n", "\n").Split('\n').Select(l => l.Length == 0 ? l : indent + l));
+    private static string Indent(string text, string indent) => EmittedText.Indent(text, indent);
 
-    private static string EscapeForBlockComment(string text) => text.Replace("*/", "* /");
+    private static string EscapeForBlockComment(string text) => EmittedText.EscapeForBlockComment(text);
 
     private static bool UsesSemanticPassThrough(FormMigrationPlan plan) =>
         plan.PromotedFields.Any(f => f.IsSemantic)

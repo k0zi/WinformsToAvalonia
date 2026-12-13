@@ -40,7 +40,7 @@ public sealed class StartupFormLocator
             project.CompileFiles
                 .Order(StringComparer.Ordinal)
                 .Where(File.Exists)
-                .Select(path => (path, File.ReadAllText(path))),
+                .Select(path => (path, SourceFileReader.ReadAllText(path))),
             forms);
 
     /// <param name="sources">Every compiled source file, as (path, text), in a stable order.</param>

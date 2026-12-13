@@ -12,7 +12,8 @@ namespace WinFormsToAvalonia.Integration.Tests;
 /// Two Forms sharing a simple name in different folders (the whole conversion crashed); a wildcard
 /// link to Forms outside the project (they were not found, then landed under a `..` namespace); a
 /// Shared Project whose item list spells a file in the wrong case (not found on Linux); and a
-/// carried-over field only part of whose users came across (the generated build warned).
+/// carried-over field only part of whose users came across (the generated build warned). Forms that
+/// share a name also each open their *own* namespace's Form from a handler, as C# would resolve it.
 /// </remarks>
 public class CorpusShapesConversionTests
 {
@@ -36,6 +37,11 @@ public class CorpusShapesConversionTests
             Assert.True(result.Vfs.TryGetText("Views/A/MainView.axaml.cs", out var view));
             Assert.Contains("    private string pattern = default!;", view);
             Assert.Contains("#pragma warning disable CS0169, CS0414, CS0649", view);
+
+            // `new MainForm()` inside A means A's own MainForm, as C# resolves it - not whichever
+            // of the two same-named Forms happened to be discovered last.
+            Assert.Contains("        new MainView().Show();", view);
+            Assert.DoesNotContain(".Views.B;", view);
 
             var buildResult = await DotnetRunner.RunAsync("build", outputDir);
             Assert.True(

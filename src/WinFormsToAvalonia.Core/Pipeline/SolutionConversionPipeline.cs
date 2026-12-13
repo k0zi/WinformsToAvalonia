@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using WinFormsToAvalonia.Core.Emission;
 using WinFormsToAvalonia.Core.Mapping;
@@ -10,7 +11,11 @@ namespace WinFormsToAvalonia.Core.Pipeline;
 /// <param name="OutputDirectory">Where the generated project folder for this one landed.</param>
 public sealed record ConvertedProject(string SourceProjectPath, string OutputDirectory, ConversionRunResult Result);
 
-public sealed record SkippedProject(string SourceProjectPath, string Reason);
+/// <param name="Failed">
+/// True when the project was skipped because its conversion threw, rather than because it holds
+/// nothing to convert - the one kind of skip a caller (and a CI exit code) must not treat as success.
+/// </param>
+public sealed record SkippedProject(string SourceProjectPath, string Reason, bool Failed = false);
 
 public sealed record SolutionConversionResult(
     string SolutionFileName,
@@ -136,8 +141,9 @@ public sealed class SolutionConversionPipeline
             catch (Exception e) when (e is not UserMappingsException and not OperationCanceledException)
             {
                 var reason = $"the conversion failed ({e.GetType().Name}: {e.Message})";
-                skipped.Add(new SkippedProject(projectPath, reason));
+                skipped.Add(new SkippedProject(projectPath, reason, Failed: true));
                 _log.Detail($"Skipped {Path.GetFileName(projectPath)}: {reason}");
+                _log.Trace(e.ToString());
             }
         }
 
@@ -328,7 +334,7 @@ public sealed class SolutionConversionPipeline
                 var path = withWeb
                     ? $"{folder}/{projectName}/{projectName}.csproj"
                     : $"{folder}/{projectName}.csproj";
-                sb.Append($"  <Project Path=\"{path}\" />\n");
+                sb.Append(CultureInfo.InvariantCulture, $"  <Project Path=\"{AxamlDocumentBuilder.Escape(path)}\" />\n");
             }
         }
 

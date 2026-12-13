@@ -18,6 +18,14 @@ public sealed partial class NuGetPackageStore
 {
     private const string FlatContainer = "https://api.nuget.org/v3-flatcontainer";
 
+    /// <summary>
+    /// One client for the process, as HttpClient is meant to be used - a new one per package left
+    /// a socket in TIME_WAIT for each, which is what a solution with dozens of packages hits.
+    /// </summary>
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(60) };
+
+    private const int DownloadAttempts = 3;
+
     private readonly IReadOnlyList<string> _globalFolders;
     private readonly string? _downloadCache;
     private readonly ConversionLog _log;
@@ -59,6 +67,14 @@ public sealed partial class NuGetPackageStore
     {
         if (NormalizeVersion(version) is not { } normalized)
         {
+            return null;
+        }
+
+        // The id comes from the project file and goes into a folder path and a URL below; one that
+        // is not a NuGet id (`..\..\x`) would extract outside the cache.
+        if (!ValidId().IsMatch(id))
+        {
+            _log.Detail($"NuGet '{id}': not a valid package id, not looked up");
             return null;
         }
 
@@ -189,19 +205,23 @@ public sealed partial class NuGetPackageStore
 
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
-            var bytes = http.GetByteArrayAsync($"{FlatContainer}/{lowerId}/{lowerVersion}/{lowerId}.{lowerVersion}.nupkg")
-                .GetAwaiter().GetResult();
-
-            using (var archive = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read))
+            using var package = Fetch($"{FlatContainer}/{lowerId}/{lowerVersion}/{lowerId}.{lowerVersion}.nupkg");
+            using (var archive = new ZipArchive(package, ZipArchiveMode.Read))
             {
-                archive.ExtractToDirectory(staging);
+                ExtractCompileAssets(archive, staging);
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             if (!Directory.Exists(target))
             {
-                Directory.Move(staging, target);
+                try
+                {
+                    Directory.Move(staging, target);
+                }
+                catch (IOException) when (IsComplete(target))
+                {
+                    // Another run downloaded the same package in the meantime - its copy is as good.
+                }
             }
 
             return IsComplete(target) ? target : null;
@@ -209,6 +229,7 @@ public sealed partial class NuGetPackageStore
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException
             or InvalidDataException or UnauthorizedAccessException)
         {
+            _log.Detail($"NuGet {id} {normalized}: download failed ({ex.GetType().Name}: {ex.Message})");
             return null;
         }
         finally
@@ -226,6 +247,73 @@ public sealed partial class NuGetPackageStore
         }
     }
 
+    /// <summary>
+    /// The package, read whole into memory - a zip needs a seekable stream. A throttled (429) or
+    /// failing (5xx) answer, or a dropped connection, is retried a couple of times before giving up.
+    /// Synchronous on purpose: the pipeline is, and <see cref="HttpClient.Send(HttpRequestMessage)"/>
+    /// avoids blocking on a task.
+    /// </summary>
+    private static MemoryStream Fetch(string url)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                using var response = Http.Send(new HttpRequestMessage(HttpMethod.Get, url));
+                var status = (int)response.StatusCode;
+                if ((status == 429 || status >= 500) && attempt < DownloadAttempts)
+                {
+                    Thread.Sleep(TimeSpan.FromSeconds(attempt));
+                    continue;
+                }
+
+                response.EnsureSuccessStatusCode();
+                var buffer = new MemoryStream();
+                using (var content = response.Content.ReadAsStream())
+                {
+                    content.CopyTo(buffer);
+                }
+
+                buffer.Position = 0;
+                return buffer;
+            }
+            catch (HttpRequestException ex) when (ex.StatusCode is null && attempt < DownloadAttempts)
+            {
+                Thread.Sleep(TimeSpan.FromSeconds(attempt));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Only what the semantic compilation reads - the .nuspec and the <c>lib/</c> and <c>ref/</c>
+    /// assemblies. A package's tools, content, native runtimes and docs can be hundreds of
+    /// megabytes nothing here ever opens. An entry whose path leads outside the folder is refused.
+    /// </summary>
+    private static void ExtractCompileAssets(ZipArchive archive, string destination)
+    {
+        var root = Path.GetFullPath(destination) + Path.DirectorySeparatorChar;
+        foreach (var entry in archive.Entries)
+        {
+            var name = entry.FullName.Replace('\\', '/');
+            var wanted = (!name.Contains('/') && name.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase))
+                || name.StartsWith("lib/", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("ref/", StringComparison.OrdinalIgnoreCase);
+            if (!wanted || name.EndsWith('/'))
+            {
+                continue;
+            }
+
+            var path = Path.GetFullPath(Path.Combine(destination, name));
+            if (!path.StartsWith(root, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException($"Package entry '{entry.FullName}' leads outside the package folder.");
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            entry.ExtractToFile(path, overwrite: false);
+        }
+    }
+
     /// <summary>An extracted package always carries its .nuspec at the root.</summary>
     private static bool IsComplete(string folder) =>
         Directory.Exists(folder) && Directory.EnumerateFiles(folder, "*.nuspec").Any();
@@ -233,4 +321,8 @@ public sealed partial class NuGetPackageStore
     // [0-9], not \d: \d also matches non-ASCII digits, which no version contains and long.Parse rejects.
     [GeneratedRegex(@"^(?<numbers>[0-9]+(\.[0-9]+){0,3})(-(?<release>[0-9A-Za-z.-]+))?(\+[0-9A-Za-z.-]+)?$")]
     private static partial Regex ExactVersion();
+
+    // NuGet's own id rule: letters, digits and underscores, separated by single dots or dashes.
+    [GeneratedRegex(@"^[A-Za-z0-9_]+([.-][A-Za-z0-9_]+)*$")]
+    private static partial Regex ValidId();
 }

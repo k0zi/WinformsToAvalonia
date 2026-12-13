@@ -76,7 +76,7 @@ public sealed class CodeBehindAnalyzer
             return CodeBehindModel.Empty(primaryFilePath ?? "");
         }
 
-        return Analyze(File.ReadAllText(primaryFilePath), primaryFilePath, formModel, className);
+        return Analyze(SourceFileReader.ReadAllText(primaryFilePath), primaryFilePath, formModel, className);
     }
 
     public CodeBehindModel Analyze(string sourceText, string filePath, FormModel formModel, string? className = null)

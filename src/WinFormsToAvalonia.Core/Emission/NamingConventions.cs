@@ -49,7 +49,6 @@ public static class NamingConventions
     /// <summary>"UserForm" -> "UserView", "MainWindow" -> "MainWindowView", "Form1" -> "Form1View".</summary>
     public static string DeriveViewName(string formClassName) => StripFormSuffix(formClassName) + "View";
 
-    /// <summary>"UserForm" -> "UserViewModel", "MainWindow" -> "MainWindowViewModel".</summary>
     /// <summary>
     /// The wrapper <c>Window</c> generated beside a UserControl-rooted main View: `MainForm` ->
     /// `MainWindow`. <paramref name="taken"/> guards the one collision this can produce - a Form
@@ -61,6 +60,7 @@ public static class NamingConventions
         return taken?.Contains(name) == true ? name + "Shell" : name;
     }
 
+    /// <summary>"UserForm" -> "UserViewModel", "MainWindow" -> "MainWindowViewModel".</summary>
     public static string DeriveViewModelName(string formClassName) => StripFormSuffix(formClassName) + "ViewModel";
 
     /// <summary>

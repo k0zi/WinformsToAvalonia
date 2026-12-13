@@ -87,6 +87,13 @@ public static class ImageListExtractor
         // mask somewhere inside the image.
         var mask = Dib.TryRead(data, strip.EndOffset);
 
+        // A mask that does not cover the strip is not one that describes it - reading it would run
+        // off the end of the payload. The images still come across, just opaque.
+        if (mask is not null && (mask.Width < strip.Width || mask.Height < strip.Height))
+        {
+            mask = null;
+        }
+
         var columns = strip.Width / width;
         if (columns <= 0)
         {
@@ -149,6 +156,8 @@ public static class ImageListExtractor
         /// </summary>
         public int EndOffset => _pixelOffset + (_stride * Height);
 
+        private const int MaxDimension = 32_768;
+
         public static Dib? TryRead(byte[] data, int offset)
         {
             const int fileHeaderLength = 14;
@@ -169,7 +178,11 @@ public static class ImageListExtractor
             var height = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(info + 8));
             var bitsPerPixel = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(info + 14));
 
-            if (width <= 0 || height == 0 || bitsPerPixel is not (1 or 4 or 8 or 24 or 32))
+            // Bounded so the stride and pixel-size arithmetic below cannot overflow into a
+            // negative size that passes the bounds check; no ImageList strip comes near it.
+            if (width is <= 0 or > MaxDimension
+                || height is 0 or > MaxDimension or < -MaxDimension
+                || bitsPerPixel is not (1 or 4 or 8 or 24 or 32))
             {
                 return null;
             }
@@ -191,7 +204,7 @@ public static class ImageListExtractor
 
             // The pixel offset is relative to the bitmap's own start, so anchor it once here.
             dib._pixelOffset += offset;
-            return dib._pixelOffset + (dib._stride * dib.Height) <= data.Length ? dib : null;
+            return dib._pixelOffset >= 0 && dib._pixelOffset + ((long)dib._stride * dib.Height) <= data.Length ? dib : null;
         }
 
         /// <summary>

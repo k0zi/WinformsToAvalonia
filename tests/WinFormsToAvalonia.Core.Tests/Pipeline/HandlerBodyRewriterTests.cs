@@ -3189,6 +3189,28 @@ public class HandlerBodyRewriterTests
     }
 
     /// <summary>
+    /// A local at the end of a partial prefix is dropped - its users are exactly the statements
+    /// that did not translate. What it *recorded* goes with it: an awaited message box made the
+    /// method async and pulled in the template, and keeping that after the statement was gone left
+    /// an `async` method with nothing to await (CS1998) in a project that must build warning-free.
+    /// </summary>
+    [Fact]
+    public void RewriteForView_TrailingLocalDropped_TakesItsAsyncAndTemplateWithIt()
+    {
+        var form = FormWith(("agreeCheckBox", "CheckBox"));
+
+        var result = Rewriter.RewriteForView(
+            "this.agreeCheckBox.Checked = true;\n" +
+            "var sure = MessageBox.Show(\"Sure?\", \"Demo\", MessageBoxButtons.YesNo) == DialogResult.Yes;\n" +
+            "SomethingThatDoesNotTranslate(sure);",
+            form);
+
+        Assert.Equal(["agreeCheckBox.IsChecked = true;"], result.MigratedStatements);
+        Assert.False(result.RequiresAsync);
+        Assert.DoesNotContain("MessageBoxFallback", result.RequiredFallbackKeys);
+    }
+
+    /// <summary>
     /// Confirm-on-close, the canonical WinForms shape. There is no statement-level translation of
     /// it - Avalonia reads `e.Cancel` when the handler first awaits, and nothing to ask before
     /// then is synchronous - so the whole body is rewritten into the Avalonia idiom: cancel,

@@ -1,0 +1,13 @@
+<Project>
+  <!--
+    Shared by the tool's own projects. Deliberately under src/ (and a sibling under tests/) rather
+    than at the repo root: samples/Avalonia, the corpus cache and CI's ./smoke are *generated*
+    projects below the root, and must build exactly as a user's would - inheriting nothing from here.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

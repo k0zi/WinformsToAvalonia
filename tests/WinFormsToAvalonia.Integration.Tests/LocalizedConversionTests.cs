@@ -38,8 +38,8 @@ public class LocalizedConversionTests
             Assert.Contains("w2a:LayoutHint.Anchor=\"Bottom,Right\"", axaml);
 
             // The image is recovered from its base64 payload and copied into Assets/.
-            Assert.Contains("Source=\"/Assets/logoPictureBox_Image.png\"", axaml);
-            var asset = Assert.Single(result.Vfs.BinaryFiles, f => f.Key == "Assets/logoPictureBox_Image.png");
+            Assert.Contains("Source=\"/Assets/MainForm_logoPictureBox_Image.png\"", axaml);
+            var asset = Assert.Single(result.Vfs.BinaryFiles, f => f.Key == "Assets/MainForm_logoPictureBox_Image.png");
             Assert.Equal([0x89, 0x50, 0x4E, 0x47], asset.Value[..4]);
 
             Assert.DoesNotContain(result.Report.Warnings, w => w.Contains("no .resx file was found", StringComparison.Ordinal));
@@ -96,4 +96,51 @@ public class LocalizedConversionTests
         }
     }
 
+    /// <summary>
+    /// Every designer names its controls from the same sequence, so two Forms each carrying a
+    /// <c>logoPictureBox.Image</c> are the ordinary case - and they used to extract into one shared
+    /// asset, leaving both Views showing whichever Form happened to be converted last.
+    /// </summary>
+    [Fact]
+    public void TwoFormsWithTheSameImageField_EachGetTheirOwnAsset()
+    {
+        var sourceDir = Path.Combine(AppContext.BaseDirectory, "SampleApps", "LocalizedApp");
+        var copyDir = Path.Combine(Path.GetTempPath(), "w2a-twoforms-src-" + Guid.NewGuid());
+        var outputDir = Path.Combine(Path.GetTempPath(), "w2a-twoforms-out-" + Guid.NewGuid());
+        try
+        {
+            Directory.CreateDirectory(copyDir);
+            foreach (var file in Directory.EnumerateFiles(sourceDir))
+            {
+                var name = Path.GetFileName(file);
+                File.Copy(file, Path.Combine(copyDir, name));
+                if (name.StartsWith("MainForm", StringComparison.Ordinal))
+                {
+                    File.WriteAllText(
+                        Path.Combine(copyDir, "SecondForm" + name["MainForm".Length..]),
+                        File.ReadAllText(file).Replace("MainForm", "SecondForm", StringComparison.Ordinal));
+                }
+            }
+
+            var result = new ConversionPipeline().Run(
+                new ConversionOptions(Path.Combine(copyDir, "LocalizedApp.csproj"), outputDir, DryRun: true));
+
+            Assert.True(result.Vfs.TryGetText("Views/MainView.axaml", out var mainAxaml));
+            Assert.True(result.Vfs.TryGetText("Views/SecondView.axaml", out var secondAxaml));
+            Assert.Contains("Source=\"/Assets/MainForm_logoPictureBox_Image.png\"", mainAxaml);
+            Assert.Contains("Source=\"/Assets/SecondForm_logoPictureBox_Image.png\"", secondAxaml);
+            Assert.Contains("Assets/MainForm_logoPictureBox_Image.png", result.Vfs.RelativePaths);
+            Assert.Contains("Assets/SecondForm_logoPictureBox_Image.png", result.Vfs.RelativePaths);
+        }
+        finally
+        {
+            foreach (var dir in new[] { copyDir, outputDir })
+            {
+                if (Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+            }
+        }
+    }
 }

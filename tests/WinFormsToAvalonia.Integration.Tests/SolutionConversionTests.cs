@@ -128,6 +128,7 @@ public class SolutionConversionTests
             var skipped = Assert.Single(result.Skipped);
             Assert.EndsWith("Broken.csproj", skipped.SourceProjectPath, StringComparison.Ordinal);
             Assert.StartsWith("the conversion failed", skipped.Reason, StringComparison.Ordinal);
+            Assert.True(skipped.Failed);
 
             var solutionText = await File.ReadAllTextAsync(Path.Combine(outputDir, "Mixed.slnx"));
             Assert.Contains("App/App.csproj", solutionText);
@@ -180,6 +181,55 @@ public class SolutionConversionTests
             if (Directory.Exists(sourceDir))
             {
                 Directory.Delete(sourceDir, recursive: true);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A project that is merely skipped is one thing; one whose conversion threw is a failure, and
+    /// the exit code has to say so even when its siblings converted - otherwise a CI step that only
+    /// looks at the exit code passes a broken solution. The --log-file report carries it too.
+    /// </summary>
+    [Fact]
+    public async Task ConvertCommand_SolutionWithABrokenProject_ExitsNonZeroAndWritesTheLogFile()
+    {
+        var sourceDir = Path.Combine(Path.GetTempPath(), "w2a-solution-cli-src-" + Guid.NewGuid());
+        var outputDir = Path.Combine(Path.GetTempPath(), "w2a-solution-cli-out-" + Guid.NewGuid());
+        var logFile = Path.Combine(sourceDir, "report.json");
+        try
+        {
+            CopyDirectory(
+                Path.Combine(AppContext.BaseDirectory, "SampleApps", "MultiProjectSolution", "Widgets"),
+                Path.Combine(sourceDir, "Widgets"));
+            Directory.CreateDirectory(Path.Combine(sourceDir, "Broken"));
+            await File.WriteAllTextAsync(Path.Combine(sourceDir, "Broken", "Broken.csproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>");
+            var solutionPath = Path.Combine(sourceDir, "Mixed.slnx");
+            await File.WriteAllTextAsync(
+                solutionPath,
+                """
+                <Solution>
+                  <Project Path="Widgets/Widgets.csproj" />
+                  <Project Path="Broken/Broken.csproj" />
+                </Solution>
+                """);
+
+            var app = new Spectre.Console.Cli.CommandApp<WinFormsToAvalonia.Cli.Commands.ConvertCommand>();
+            var exitCode = app.Run(["--source", solutionPath, "--output", outputDir, "--dry-run", "--log-file", logFile]);
+
+            Assert.Equal(2, exitCode);
+            using var report = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(logFile));
+            Assert.Single(report.RootElement.GetProperty("projects").EnumerateArray());
+            var skipped = Assert.Single(report.RootElement.GetProperty("skipped").EnumerateArray());
+            Assert.True(skipped.GetProperty("failed").GetBoolean());
+        }
+        finally
+        {
+            foreach (var dir in new[] { sourceDir, outputDir })
+            {
+                if (Directory.Exists(dir))
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
             }
         }
     }

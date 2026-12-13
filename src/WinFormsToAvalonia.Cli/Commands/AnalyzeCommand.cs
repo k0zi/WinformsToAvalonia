@@ -24,6 +24,9 @@ public sealed class AnalyzeCommand : Command<AnalyzeCommandSettings>
             ? SolutionReader.ReadProjectPaths(settings.Source)
             : [settings.Source];
 
+        // A project that could not be analysed is reported and the rest still are - but the exit
+        // code says so, like `convert`'s, so a script cannot mistake a partial preview for a clean one.
+        var failures = 0;
         foreach (var projectPath in projectPaths)
         {
             if (!File.Exists(projectPath))
@@ -31,6 +34,7 @@ public sealed class AnalyzeCommand : Command<AnalyzeCommandSettings>
                 AnsiConsole.MarkupLine(
                     $"[yellow]{Markup.Escape(Path.GetFileName(projectPath))}[/]: " +
                     "the solution lists it, but the file is not there.");
+                failures++;
                 continue;
             }
 
@@ -40,10 +44,20 @@ public sealed class AnalyzeCommand : Command<AnalyzeCommandSettings>
                 AnsiConsole.MarkupLine($"[bold]{Markup.Escape(Path.GetFileName(projectPath))}[/]");
             }
 
-            Analyze(projectPath, settings.Verbose);
+            try
+            {
+                Analyze(projectPath, settings.Verbose);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                AnsiConsole.MarkupLine(
+                    $"[red]{Markup.Escape(Path.GetFileName(projectPath))}[/]: could not be analysed " +
+                    $"({Markup.Escape(e.GetType().Name)}: {Markup.Escape(e.Message)}).");
+                failures++;
+            }
         }
 
-        return 0;
+        return failures > 0 ? 2 : 0;
     }
 
     private static void Analyze(string projectPath, bool verbose)

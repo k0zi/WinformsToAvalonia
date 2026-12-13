@@ -58,8 +58,8 @@ public class VisualStyleConversionTests
             // payload in the form's .resx and copied into Assets/.
             var imageElement = SingleElementContaining(axaml, "x:Name=\"logoPictureBox\"");
             Assert.DoesNotContain("Background=", imageElement);
-            Assert.Contains("Source=\"/Assets/logoPictureBox_Image.png\"", imageElement);
-            Assert.Contains("Assets/logoPictureBox_Image.png", vfs.RelativePaths);
+            Assert.Contains("Source=\"/Assets/MainForm_logoPictureBox_Image.png\"", imageElement);
+            Assert.Contains("Assets/MainForm_logoPictureBox_Image.png", vfs.RelativePaths);
 
             // GroupBox stopped being a bundled fallback when Avalonia 12 shipped a real one, and
             // a real TemplatedControl carries the whole styling surface - so the designer's

@@ -31,6 +31,53 @@ public class AxamlEmitterTests
         Assert.Equal(expected, result.Axaml);
     }
 
+    /// <summary>
+    /// The output is text in a language whose decimal separator is a dot, whatever the machine's
+    /// culture says. On hu-HU (or de-DE) a current-culture format writes `10,67` - an invalid
+    /// FontSize the generated project only finds out about at XAML load.
+    /// </summary>
+    [Fact]
+    public void EmitView_UnderACommaDecimalCulture_StillWritesInvariantNumbers()
+    {
+        const string designer = """
+            namespace Demo
+            {
+                partial class CultureForm
+                {
+                    private void InitializeComponent()
+                    {
+                        this.label1 = new System.Windows.Forms.Label();
+                        this.label1.Font = new System.Drawing.Font("Segoe UI", 8F);
+                        this.label1.Location = new System.Drawing.Point(12, 12);
+                        this.label1.Size = new System.Drawing.Size(100, 23);
+                        this.label1.Text = "x";
+                        this.Controls.Add(this.label1);
+                    }
+
+                    private System.Windows.Forms.Label label1;
+                }
+            }
+            """;
+
+        var previous = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("hu-HU");
+            var formModel = new ControlGraphBuilder().Build(
+                new DesignerSyntaxWalker().Walk(designer, "CultureForm.Designer.cs", "CultureForm", "Demo"));
+
+            var axaml = new AxamlEmitter(new ControlMappingRegistry())
+                .EmitView(formModel, "Demo", "CultureView", "CultureViewModel").Axaml;
+
+            Assert.Contains("FontSize=\"10.67\"", axaml);
+            Assert.DoesNotContain("10,67", axaml);
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = previous;
+        }
+    }
+
     [Fact]
     public void EmitView_FallbackMappedControl_EmitsControlsPrefixedElementAndReportsUsedKey()
     {
