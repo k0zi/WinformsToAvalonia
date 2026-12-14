@@ -93,7 +93,7 @@ public sealed class SemanticClassScope
             ? FindSoleConstructor()
             : FindMethodDeclaration(methodName);
 
-        if (declaration is not { Body: { } originalBody } || _project.Compilation is not { } compilation)
+        if (declaration is not { Body: { } originalBody } || _project.Compilation is null)
         {
             return null;
         }
@@ -103,7 +103,7 @@ public sealed class SemanticClassScope
             .WithExpressionBody(null)
             .WithSemicolonToken(default);
 
-        var model = compilation.GetSemanticModel(declaration.SyntaxTree);
+        var model = _project.ModelFor(declaration.SyntaxTree);
         // The replica is a tree of its own; the speculative model answers for *its* nodes.
         if (!model.TryGetSpeculativeSemanticModelForMethodBody(originalBody.SpanStart, replica, out var speculative)
             || replica.Body is not { } boundBody)
@@ -135,7 +135,7 @@ public sealed class SemanticClassScope
         };
 
     private NeutralityChecker CreateChecker(SyntaxTree tree, Func<ISymbol, bool> ownMemberAllowed, bool refuseMethodParameters) =>
-        CreateChecker(_project.Compilation!.GetSemanticModel(tree), ownMemberAllowed, refuseMethodParameters);
+        CreateChecker(_project.ModelFor(tree), ownMemberAllowed, refuseMethodParameters);
 
     private MethodDeclarationSyntax? FindMethodDeclaration(string methodName) =>
         FindSingle<IMethodSymbol>(methodName) is { MethodKind: MethodKind.Ordinary, DeclaringSyntaxReferences: [{ } reference] }

@@ -51,6 +51,89 @@ public sealed partial class HandlerBodyRewriter
         return false;
     }
 
+    /// <summary>
+    /// One shape of call statement: <c>null</c> when the call is not that shape, so the next matcher
+    /// is asked; <c>true</c> when it translated; <c>false</c> when it <em>is</em> that shape and
+    /// cannot be translated - which ends the search, because a later, more general matcher would
+    /// only get the same call wrong.
+    /// </summary>
+    private delegate bool? InvocationMatcher(
+        ExpressionSyntax? receiver,
+        string methodName,
+        InvocationExpressionSyntax invocation,
+        IRewriteTarget target,
+        out RewrittenStatement rewritten);
+
+    /// <summary>A matcher whose refusal only means "not mine": the search goes on.</summary>
+    private delegate bool FallThroughMatcher(
+        ExpressionSyntax? receiver,
+        string methodName,
+        InvocationExpressionSyntax invocation,
+        IRewriteTarget target,
+        out RewrittenStatement rewritten);
+
+    private static InvocationMatcher OrNext(FallThroughMatcher matcher) =>
+        (ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten) =>
+            matcher(receiver, methodName, invocation, target, out rewritten) ? true : null;
+
+    /// <summary>
+    /// Every call-statement shape, in the order they are tried. The order is the meaning: a specific
+    /// shape (a Timer's <c>Start()</c>) has to be asked before a general one (a catalog control
+    /// method), and everything after <see cref="WindowApisOnly"/> exists only on a View.
+    /// </summary>
+    private static readonly InvocationMatcher[] InvocationMatchers =
+    [
+        // `Properties.Settings.Default.Save();` (and Reload/Reset), on the generated class.
+        ProjectSettingsCall,
+        // `this.Invoke(...)` / `BeginInvoke(...)` - back onto the UI thread.
+        OrNext(TryRewriteUiThreadMarshal),
+        // `new SettingsForm().ShowDialog();` / `.Show();` - opening another converted Form.
+        NewFormNavigation,
+        // The same call on a local the pass already resolved to a View - the
+        // `var dialog = new SettingsForm(); dialog.ShowDialog(this);` shape.
+        LocalViewNavigation,
+        // `panel1.Controls.Add(button);` / `statusStrip1.Items.Add(label);` - a control the body
+        // created, given a parent. See HandlerBodyRewriter.RuntimeControls.cs.
+        OrNext(TryRewriteChildCollectionCall),
+        // `itemsTreeView.Nodes.Add("Documents");` / `.Nodes.Clear();` - building a tree at run
+        // time, which is most of what a Form_Load does to one.
+        OrNext(TryRewriteTreeNodeCall),
+        // `treeView1.ExpandAll();` - one WinForms call, one Avalonia loop.
+        OrNext(TryRewriteExpandAll),
+        // `printDocument1.Print();` / a print dialog's ShowDialog - see TryRewritePrintCall.
+        OrNext(TryRewritePrintCall),
+        // `checkedListBox1.SetItemChecked(0, true);` - the per-item tick.
+        OrNext(CheckedListItemCall),
+        // `e.Graphics.DrawString(...)` - its own shape, see TryRewriteDrawString.
+        OrNext(TryRewriteDrawString),
+        // `e.Graphics.DrawEllipse(...)` inside a Paint handler.
+        OrNext(TryRewriteGraphicsCall),
+        // `listView1.Items.Add(new ListViewItem("x"));` - into the ListBox a ListView became, or
+        // as a row of the Details-mode DataGrid's collection. See TryRewriteListViewItemCall.
+        OrNext(TryRewriteListViewItemCall),
+        // `comboBox1.Items.Clear();` / `.Add(x)` / `.AddRange(array)` - a list filled from code.
+        OrNext(TryRewriteListItemsCall),
+        // `clockTimer.Start();` - a DispatcherTimer keeps the same two verbs.
+        OrNext(DispatcherTimerCall),
+        // `control.Clear();` / `control.AppendText(x);` - see ControlMethodCall.
+        OrNext(ControlMethodCall),
+        // `SetBusy(false);` / `this.SetBusy(false);` - see PromotedHelperCall.
+        OrNext(PromotedHelperCall),
+        // `errorProvider1.SetError(this.nameTextBox, "…")` - see TryRewriteSetError.
+        OrNext(SetErrorCall),
+        // `Thread.Sleep(100);` / `File.WriteAllText(path, text);` - see SafeStaticCall.
+        OrNext(SafeStaticCall),
+        // `soundPlayer1.Play();` / `eventLog1.WriteEntry("...");` - see ComponentCall.
+        OrNext(ComponentCall),
+        WindowApisOnly,
+        // Form lifetime members, called bare or through `this`. The View *is* the Window.
+        FormLifetimeCall,
+        OrNext(MessageBoxCall),
+        // `Clipboard.SetText(x)` - see ClipboardCall.
+        OrNext(ClipboardCall),
+        OrNext(ApplicationExitCall),
+    ];
+
     private static bool TryRewriteInvocation(
         InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
     {
@@ -61,246 +144,285 @@ public sealed partial class HandlerBodyRewriter
             return false;
         }
 
-        // `Properties.Settings.Default.Save();` (and Reload/Reset), on the generated class.
-        if (receiver is not null && ExpressionEvaluator.IsProjectSettingsInstance(receiver))
+        foreach (var matcher in InvocationMatchers)
         {
-            if (target.ProjectSettings.IsEmpty
-                || !ProjectSettingsAccess.Methods.Contains(methodName)
-                || invocation.ArgumentList.Arguments.Count != 0)
+            if (matcher(receiver, methodName, invocation, target, out rewritten) is { } decided)
             {
-                return false;
+                return decided;
             }
-
-            rewritten = new RewrittenStatement($"{target.ProjectSettings.InstanceExpression}.{methodName}();");
-            return true;
         }
 
-        // `this.Invoke(...)` / `BeginInvoke(...)` - back onto the UI thread.
-        if (TryRewriteUiThreadMarshal(receiver, methodName, invocation, target, out rewritten))
+        rewritten = default;
+        return false;
+    }
+
+    private static bool? ProjectSettingsCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        if (receiver is null || !ExpressionEvaluator.IsProjectSettingsInstance(receiver))
         {
-            return true;
+            return null;
         }
 
-        // `new SettingsForm().ShowDialog();` / `.Show();` - opening another converted Form.
-        if (receiver is ObjectCreationExpressionSyntax creation)
+        if (target.ProjectSettings.IsEmpty
+            || !ProjectSettingsAccess.Methods.Contains(methodName)
+            || invocation.ArgumentList.Arguments.Count != 0)
         {
-            return TryRewriteFormNavigation(creation, methodName, invocation, target, out rewritten);
+            return false;
         }
 
-        // The same call on a local the pass already resolved to a View - the
-        // `var dialog = new SettingsForm(); dialog.ShowDialog(this);` shape.
-        if (receiver is IdentifierNameSyntax { Identifier.ValueText: var dialogLocal }
+        rewritten = new RewrittenStatement($"{target.ProjectSettings.InstanceExpression}.{methodName}();");
+        return true;
+    }
+
+    private static bool? NewFormNavigation(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        return receiver is ObjectCreationExpressionSyntax creation
+            ? TryRewriteFormNavigation(creation, methodName, invocation, target, out rewritten)
+            : null;
+    }
+
+    private static bool? LocalViewNavigation(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        return receiver is IdentifierNameSyntax { Identifier.ValueText: var dialogLocal }
             && target.Locals.TryGet(dialogLocal, out var dialogKind)
-            && dialogKind == LocalKind.FormView)
+            && dialogKind == LocalKind.FormView
+                ? TryRewriteViewNavigationCall(dialogLocal, methodName, invocation, target, out rewritten)
+                : null;
+    }
+
+    private static bool CheckedListItemCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        if (!TryRewriteCheckedListItem(receiver, methodName, invocation, target, out var checkedItem))
         {
-            return TryRewriteViewNavigationCall(dialogLocal, methodName, invocation, target, out rewritten);
+            return false;
         }
 
-        // `panel1.Controls.Add(button);` / `statusStrip1.Items.Add(label);` - a control the body
-        // created, given a parent. See HandlerBodyRewriter.RuntimeControls.cs.
-        if (TryRewriteChildCollectionCall(receiver, methodName, invocation, target, out rewritten))
+        rewritten = new RewrittenStatement($"{checkedItem};");
+        return true;
+    }
+
+    private static bool DispatcherTimerCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        if (invocation.ArgumentList.Arguments.Count != 0
+            || receiver is null
+            || !target.TryResolveControlField(receiver, out var timerField)
+            || !target.IsDispatcherTimerField(timerField)
+            || !DispatcherTimerMemberCatalog.TryGetMethod(methodName, out var timerMethod))
         {
-            return true;
+            return false;
         }
 
-        // `itemsTreeView.Nodes.Add("Documents");` / `.Nodes.Clear();` - building a tree at run
-        // time, which is most of what a Form_Load does to one.
-        if (TryRewriteTreeNodeCall(receiver, methodName, invocation, target, out rewritten))
-        {
-            return true;
-        }
+        rewritten = new RewrittenStatement($"{timerField}.{timerMethod}();");
+        return true;
+    }
 
-        // `treeView1.ExpandAll();` - one WinForms call, one Avalonia loop.
-        if (TryRewriteExpandAll(receiver, methodName, invocation, target, out rewritten))
-        {
-            return true;
-        }
-
-        // `listView1.Items.Add(new ListViewItem("x"));` - only where the ListView became a
-        // ListBox, which is the only shape with a faithful answer.
-        // `printDocument1.Print();` / a print dialog's ShowDialog - see TryRewritePrintCall.
-        if (TryRewritePrintCall(receiver, methodName, invocation, target, out rewritten))
-        {
-            return true;
-        }
-
-        // `checkedListBox1.SetItemChecked(0, true);` - the per-item tick.
-        if (TryRewriteCheckedListItem(receiver, methodName, invocation, target, out var checkedItem))
-        {
-            rewritten = new RewrittenStatement($"{checkedItem};");
-            return true;
-        }
-
-        // `e.Graphics.DrawString(...)` - its own shape, see TryRewriteDrawString.
-        if (TryRewriteDrawString(receiver, methodName, invocation, target, out rewritten))
-        {
-            return true;
-        }
-
-        // `e.Graphics.DrawEllipse(...)` inside a Paint handler.
-        if (TryRewriteGraphicsCall(receiver, methodName, invocation, target, out rewritten))
-        {
-            return true;
-        }
-
-        if (TryRewriteListViewItemCall(receiver, methodName, invocation, target, out rewritten))
-        {
-            return true;
-        }
-
-        // `comboBox1.Items.Clear();` / `.Add(x)` / `.AddRange(array)` - a list filled from code.
-        if (TryRewriteListItemsCall(receiver, methodName, invocation, target, out rewritten))
-        {
-            return true;
-        }
-
-        // `clockTimer.Start();` - a DispatcherTimer keeps the same two verbs.
-        if (invocation.ArgumentList.Arguments.Count == 0
-            && receiver is not null
-            && target.TryResolveControlField(receiver, out var timerField)
-            && target.IsDispatcherTimerField(timerField)
-            && DispatcherTimerMemberCatalog.TryGetMethod(methodName, out var timerMethod))
-        {
-            rewritten = new RewrittenStatement($"{timerField}.{timerMethod}();");
-            return true;
-        }
-
-        // `control.Clear();` / `control.AppendText(x);` - a method with an exact Avalonia
-        // equivalent, per ControlMethodCatalog. The arguments go through the ordinary expression
-        // path first, so one reaching for a WinForms API refuses the whole call.
-        if (receiver is not null
-            && (target.TryResolveControlField(receiver, out var controlField)
+    /// <summary>
+    /// A method with an exact Avalonia equivalent, per ControlMethodCatalog. The arguments go
+    /// through the ordinary expression path first, so one reaching for a WinForms API refuses the
+    /// whole call.
+    /// </summary>
+    private static bool ControlMethodCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        if (receiver is null
+            || !(target.TryResolveControlField(receiver, out var controlField)
                 || target.TryResolveVendorControlField(receiver, out controlField))
-            && TryRewriteArguments(invocation, target, out var methodArguments)
-            && target.TryResolveControlMethod(controlField, methodName, methodArguments, out var call))
-        {
-            rewritten = new RewrittenStatement(call);
-            return true;
-        }
-
-        // `SetBusy(false);` / `this.SetBusy(false);` - a code-behind helper this run emitted as
-        // real code. An async one is only callable here, as a statement: awaiting it inside a
-        // larger expression would need parenthesizing rules this rewriter does not model.
-        if ((receiver is null || receiver is ThisExpressionSyntax)
-            && target.TryResolveHelperCall(methodName, invocation.ArgumentList.Arguments.Count, out var helper)
-            && TryRewriteArguments(invocation, target, out var helperArguments))
-        {
-            var await_ = helper.IsAsync ? "await " : "";
-            rewritten = new RewrittenStatement(
-                $"{await_}{methodName}({string.Join(", ", helperArguments)});",
-                RequiresAsync: helper.IsAsync);
-            return true;
-        }
-
-        // `errorProvider1.SetError(this.nameTextBox, "…")` - see TryRewriteSetError.
-        if (TryRewriteSetError(invocation, receiver, methodName, target, out rewritten))
-        {
-            return true;
-        }
-
-        // `Thread.Sleep(100);` / `File.WriteAllText(path, text);` - a call on a safe BCL type used
-        // for its side effect. The expression path already accepts these; a statement is the other
-        // half, and the shape a save-dialog handler reaches for on its very next line.
-        if (receiver is not null
-            && IsSafeStaticReceiver(receiver, out _)
-            && TryRewriteCallExpression(invocation, target, out var staticCall))
-        {
-            rewritten = new RewrittenStatement($"{staticCall};");
-            return true;
-        }
-
-        // `soundPlayer1.Play();` / `eventLog1.WriteEntry("...");` - a call on an unchanged .NET
-        // component. The arguments still go through the ordinary expression path, so one that
-        // names a control is translated and one that names a WinForms API refuses.
-        if (receiver is not null
-            && TryRewriteComponentPath(receiver, target, out _)
-            && TryRewriteCallExpression(invocation, target, out var componentCall))
-        {
-            rewritten = new RewrittenStatement($"{componentCall};");
-            return true;
-        }
-
-        if (!target.AllowsWindowApis)
+            || !TryRewriteArguments(invocation, target, out var methodArguments)
+            || !target.TryResolveControlMethod(controlField, methodName, methodArguments, out var call))
         {
             return false;
         }
 
-        // Form lifetime members, called bare or through `this`. The View *is* the Window.
-        if (receiver is null || receiver is ThisExpressionSyntax)
+        rewritten = new RewrittenStatement(call);
+        return true;
+    }
+
+    /// <summary>
+    /// A code-behind helper this run emitted as real code. An async one is only callable here, as
+    /// a statement: awaiting it inside a larger expression would need parenthesizing rules this
+    /// rewriter does not model.
+    /// </summary>
+    private static bool PromotedHelperCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        if (receiver is not (null or ThisExpressionSyntax)
+            || !target.TryResolveHelperCall(methodName, invocation.ArgumentList.Arguments.Count, out var helper)
+            || !TryRewriteArguments(invocation, target, out var helperArguments))
         {
-            if (invocation.ArgumentList.Arguments.Count > 0)
-            {
-                return false;
-            }
-
-            switch (methodName)
-            {
-                // The Form's drawing lives on its paint layer, and repainting has to follow it.
-                case "Invalidate" or "Refresh" when target.TryResolveFormPaintLayer(out var paintLayer):
-                    rewritten = new RewrittenStatement($"{paintLayer}.InvalidateVisual();");
-                    return true;
-
-                // Only a Window has these. A converted UserControl is not one and cannot reach
-                // one - Avalonia's UserControl has no Close/Show/Activate at all - so emitting
-                // them there would not compile.
-                case "Close" when target.ReachesWindow:
-                    rewritten = new RewrittenStatement($"{target.WindowMemberPrefix}Close();");
-                    return true;
-                case "Activate" when target.ReachesWindow:
-                    rewritten = new RewrittenStatement($"{target.WindowMemberPrefix}Activate();");
-                    return true;
-                case "Show" when target.ReachesWindow:
-                    rewritten = new RewrittenStatement($"{target.WindowMemberPrefix}Show();");
-                    return true;
-
-                // On a UserControl the same call means what it meant in WinForms: make me
-                // visible. Which is also why Hide() needs no host check at all.
-                case "Show":
-                    rewritten = new RewrittenStatement("IsVisible = true;");
-                    return true;
-                case "Hide":
-                    // Avalonia's Window.Hide() exists, but WinForms' Hide() on a control means
-                    // Visible = false; using IsVisible keeps one meaning for both.
-                    rewritten = new RewrittenStatement("IsVisible = false;");
-                    return true;
-            }
-
             return false;
         }
 
-        if (MessageBoxReceivers.IsMessageBox(receiver) && methodName == "Show")
+        var await_ = helper.IsAsync ? "await " : "";
+        rewritten = new RewrittenStatement(
+            $"{await_}{methodName}({string.Join(", ", helperArguments)});",
+            RequiresAsync: helper.IsAsync);
+        return true;
+    }
+
+    private static bool SetErrorCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten) =>
+        TryRewriteSetError(invocation, receiver, methodName, target, out rewritten);
+
+    /// <summary>
+    /// A call on a safe BCL type used for its side effect. The expression path already accepts
+    /// these; a statement is the other half, and the shape a save-dialog handler reaches for on its
+    /// very next line.
+    /// </summary>
+    private static bool SafeStaticCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        if (receiver is null
+            || !IsSafeStaticReceiver(receiver, out _)
+            || !TryRewriteCallExpression(invocation, target, out var staticCall))
         {
-            return TryRewriteMessageBox(invocation, target, out rewritten);
+            return false;
         }
 
-        // `Clipboard.SetText(x)`. Avalonia's clipboard hangs off the TopLevel and is async, so
-        // this makes the handler async - the same consequence a message box has.
-        if (receiver is IdentifierNameSyntax { Identifier.ValueText: "Clipboard" }
-            && methodName == "SetText"
-            && invocation.ArgumentList.Arguments is [{ Expression: var clipboardText }]
-            && TryRewriteExpression(clipboardText, target, out var clipboardValue))
+        rewritten = new RewrittenStatement($"{staticCall};");
+        return true;
+    }
+
+    /// <summary>
+    /// A call on an unchanged .NET component. The arguments still go through the ordinary
+    /// expression path, so one that names a control is translated and one that names a WinForms
+    /// API refuses.
+    /// </summary>
+    private static bool ComponentCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        if (receiver is null
+            || !TryRewriteComponentPath(receiver, target, out _)
+            || !TryRewriteCallExpression(invocation, target, out var componentCall))
         {
-            rewritten = new RewrittenStatement(
-                // SetTextAsync is an extension method on IClipboard, so the namespace matters -
-                // and TopLevel.Clipboard is nullable, so the argument needs the second `!` to
-                // keep the generated project warning-free under nullable.
-                $"await TopLevel.GetTopLevel(this)!.Clipboard!.SetTextAsync({clipboardValue});",
-                RequiredUsings: ["Avalonia.Controls", "Avalonia.Input.Platform"],
-                RequiresAsync: true);
-            return true;
+            return false;
         }
 
-        if (receiver is IdentifierNameSyntax { Identifier.ValueText: "Application" }
-            && methodName == "Exit"
-            && invocation.ArgumentList.Arguments.Count == 0)
+        rewritten = new RewrittenStatement($"{componentCall};");
+        return true;
+    }
+
+    /// <summary>The fence before the matchers that only a View can answer: a ViewModel stops here.</summary>
+    private static bool? WindowApisOnly(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        return target.AllowsWindowApis ? null : false;
+    }
+
+    private static bool? FormLifetimeCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        if (receiver is not (null or ThisExpressionSyntax))
         {
-            rewritten = new RewrittenStatement(
-                "(Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.Shutdown();",
-                RequiredUsings: ["Avalonia", "Avalonia.Controls.ApplicationLifetimes"]);
-            return true;
+            return null;
+        }
+
+        if (invocation.ArgumentList.Arguments.Count > 0)
+        {
+            return false;
+        }
+
+        switch (methodName)
+        {
+            // The Form's drawing lives on its paint layer, and repainting has to follow it.
+            case "Invalidate" or "Refresh" when target.TryResolveFormPaintLayer(out var paintLayer):
+                rewritten = new RewrittenStatement($"{paintLayer}.InvalidateVisual();");
+                return true;
+
+            // Only a Window has these. A converted UserControl is not one and cannot reach
+            // one - Avalonia's UserControl has no Close/Show/Activate at all - so emitting
+            // them there would not compile.
+            case "Close" when target.ReachesWindow:
+                rewritten = new RewrittenStatement($"{target.WindowMemberPrefix}Close();");
+                return true;
+            case "Activate" when target.ReachesWindow:
+                rewritten = new RewrittenStatement($"{target.WindowMemberPrefix}Activate();");
+                return true;
+            case "Show" when target.ReachesWindow:
+                rewritten = new RewrittenStatement($"{target.WindowMemberPrefix}Show();");
+                return true;
+
+            // On a UserControl the same call means what it meant in WinForms: make me
+            // visible. Which is also why Hide() needs no host check at all.
+            case "Show":
+                rewritten = new RewrittenStatement("IsVisible = true;");
+                return true;
+            case "Hide":
+                // Avalonia's Window.Hide() exists, but WinForms' Hide() on a control means
+                // Visible = false; using IsVisible keeps one meaning for both.
+                rewritten = new RewrittenStatement("IsVisible = false;");
+                return true;
         }
 
         return false;
+    }
+
+    private static bool MessageBoxCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        return receiver is not null
+            && MessageBoxReceivers.IsMessageBox(receiver)
+            && methodName == "Show"
+            && TryRewriteMessageBox(invocation, target, out rewritten);
+    }
+
+    /// <summary>
+    /// Avalonia's clipboard hangs off the TopLevel and is async, so this makes the handler async -
+    /// the same consequence a message box has.
+    /// </summary>
+    private static bool ClipboardCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        if (receiver is not IdentifierNameSyntax { Identifier.ValueText: "Clipboard" }
+            || methodName != "SetText"
+            || invocation.ArgumentList.Arguments is not [{ Expression: var clipboardText }]
+            || !TryRewriteExpression(clipboardText, target, out var clipboardValue))
+        {
+            return false;
+        }
+
+        rewritten = new RewrittenStatement(
+            // SetTextAsync is an extension method on IClipboard, so the namespace matters -
+            // and TopLevel.Clipboard is nullable, so the argument needs the second `!` to
+            // keep the generated project warning-free under nullable.
+            $"await TopLevel.GetTopLevel(this)!.Clipboard!.SetTextAsync({clipboardValue});",
+            RequiredUsings: ["Avalonia.Controls", "Avalonia.Input.Platform"],
+            RequiresAsync: true);
+        return true;
+    }
+
+    private static bool ApplicationExitCall(
+        ExpressionSyntax? receiver, string methodName, InvocationExpressionSyntax invocation, IRewriteTarget target, out RewrittenStatement rewritten)
+    {
+        rewritten = default;
+        if (receiver is not IdentifierNameSyntax { Identifier.ValueText: "Application" }
+            || methodName != "Exit"
+            || invocation.ArgumentList.Arguments.Count != 0)
+        {
+            return false;
+        }
+
+        rewritten = new RewrittenStatement(
+            "(Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.Shutdown();",
+            RequiredUsings: ["Avalonia", "Avalonia.Controls.ApplicationLifetimes"]);
+        return true;
     }
 
     /// <summary>
@@ -379,13 +501,13 @@ public sealed partial class HandlerBodyRewriter
     /// </summary>
     private static bool TryRewriteExpression(ExpressionSyntax expression, IRewriteTarget target, out string text)
     {
-        var snapshot = target.Requirements.Snapshot();
+        var snapshot = target.Checkpoint();
         if (TryRewriteExpressionCore(expression, target, out text))
         {
             return true;
         }
 
-        target.Requirements.Restore(snapshot);
+        target.Rollback(snapshot);
 
         // An expression has no channel for "this needs awaiting" other than the requirements, and
         // an await inside a larger expression is exactly what this rewriter avoids reasoning about.

@@ -50,9 +50,11 @@ public sealed class SemanticProjectContext
         + "global using global::System.Threading.Tasks;\n";
 
     private readonly HashSet<SyntaxTree> _carriedTrees;
+    private readonly SemanticModelCache? _models;
 
     private SemanticProjectContext(
         CSharpCompilation? compilation,
+        SemanticModelCache? models,
         HashSet<SyntaxTree> carriedTrees,
         IReadOnlyList<CarriedSourceFile> carriedFiles,
         IReadOnlyList<string> warnings,
@@ -62,6 +64,7 @@ public sealed class SemanticProjectContext
     {
         NotCarriedPackages = notCarriedPackages;
         Compilation = compilation;
+        _models = models;
         _carriedTrees = carriedTrees;
         CarriedFiles = carriedFiles;
         CarriedPackages = carriedPackages;
@@ -77,9 +80,12 @@ public sealed class SemanticProjectContext
     public static IReadOnlySet<string> SimpleNameNamespaces => NeutralityChecker.ImplicitNamespaces;
 
     /// <summary>No semantic information: every stage behaves exactly as it did before this existed.</summary>
-    public static SemanticProjectContext None { get; } = new(null, [], [], [], "", [], []);
+    public static SemanticProjectContext None { get; } = new(null, null, [], [], [], "", [], []);
 
     internal CSharpCompilation? Compilation { get; }
+
+    /// <summary>The tree's model, shared by every question asked of it; only valid when <see cref="Compilation"/> is set.</summary>
+    internal SemanticModel ModelFor(SyntaxTree tree) => _models!.For(tree);
 
     /// <summary>The project's own UI-neutral source files, copied into the generated project.</summary>
     public IReadOnlyList<CarriedSourceFile> CarriedFiles { get; }
@@ -119,9 +125,11 @@ public sealed class SemanticProjectContext
         WinFormsProjectModel project,
         string generatedRootNamespace,
         IReadOnlySet<string> artifactTypeNames,
-        NuGetPackageStore? packageStore = null)
+        NuGetPackageStore? packageStore = null,
+        SourceCache? sources = null)
     {
-        var parseOptions = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Latest);
+        sources ??= new SourceCache();
+        var parseOptions = SourceCache.ParseOptions;
         var trees = new List<SyntaxTree>();
 
         // Where each file lands if it comes across: the project's own at their own relative path,
@@ -132,17 +140,16 @@ public sealed class SemanticProjectContext
         {
             foreach (var file in source.CompileFiles.Order(StringComparer.Ordinal))
             {
-                string text;
+                SyntaxTree tree;
                 try
                 {
-                    text = SourceFileReader.ReadAllText(file);
+                    tree = sources.Tree(file);
                 }
                 catch (IOException)
                 {
                     continue;
                 }
 
-                var tree = CSharpSyntaxTree.ParseText(text, parseOptions, path: file);
                 trees.Add(tree);
                 origins[tree] = (source.ProjectDirectory, outputFolder);
             }
@@ -190,12 +197,13 @@ public sealed class SemanticProjectContext
         string OutputPathOf(SyntaxTree tree) =>
             origins[tree].OutputFolder + RelativePathOf(origins[tree].ProjectDirectory, tree.FilePath);
 
-        var (carried, warnings) = DecideCarriedTrees(compilation, trees, generatedRootNamespace, artifactTypeNames, OutputPathOf);
+        var models = new SemanticModelCache(compilation);
+        var (carried, warnings) = DecideCarriedTrees(models, trees, generatedRootNamespace, artifactTypeNames, OutputPathOf);
 
         // Only what the code really uses: a package nothing calls is a restore - and possibly an
         // audit warning - the generated project does not need. Un-migrated code counts as a use,
         // so its TODO compiles once a human writes it.
-        var used = packageReferences.Count == 0 ? [] : AssembliesNamedBy(compilation, trees);
+        var used = packageReferences.Count == 0 ? [] : AssembliesNamedBy(models, trees);
         var carriedPackages = packageReferences
             .Where(r => compilation.GetAssemblyOrModuleSymbol(r.Key) is IAssemblySymbol assembly && used.Contains(assembly))
             .Select(r => r.Value)
@@ -209,11 +217,11 @@ public sealed class SemanticProjectContext
             .OrderBy(OutputPathOf, StringComparer.Ordinal)
             .Select(t => new CarriedSourceFile(
                 OutputPathOf(t),
-                RenderCarriedFile(compilation, t, nullableDisable),
+                RenderCarriedFile(models, t, nullableDisable),
                 t.FilePath))
             .ToList();
 
-        return new SemanticProjectContext(compilation, carried, files, warnings, generatedRootNamespace, carriedPackages, notCarriedPackages);
+        return new SemanticProjectContext(compilation, models, carried, files, warnings, generatedRootNamespace, carriedPackages, notCarriedPackages);
     }
 
     /// <summary>
@@ -235,7 +243,7 @@ public sealed class SemanticProjectContext
 
         foreach (var reference in nested.DeclaringSyntaxReferences)
         {
-            var model = Compilation.GetSemanticModel(reference.SyntaxTree);
+            var model = ModelFor(reference.SyntaxTree);
             if (model.GetDiagnostics(reference.Span).FirstOrDefault(d => d.Severity == DiagnosticSeverity.Error) is { } error)
             {
                 return error.GetMessage(System.Globalization.CultureInfo.InvariantCulture);
@@ -261,12 +269,12 @@ public sealed class SemanticProjectContext
     /// <c>GetUsedAssemblyReferences</c> cannot answer this here: in a compilation with errors - every
     /// WinForms name is one - it reports every reference as used.
     /// </summary>
-    private static HashSet<IAssemblySymbol> AssembliesNamedBy(CSharpCompilation compilation, IEnumerable<SyntaxTree> trees)
+    private static HashSet<IAssemblySymbol> AssembliesNamedBy(SemanticModelCache models, IEnumerable<SyntaxTree> trees)
     {
         var assemblies = new HashSet<IAssemblySymbol>(SymbolEqualityComparer.Default);
         foreach (var tree in trees)
         {
-            var model = compilation.GetSemanticModel(tree);
+            var model = models.For(tree);
             foreach (var name in tree.GetRoot().DescendantNodes().OfType<SimpleNameSyntax>())
             {
                 var info = model.GetSymbolInfo(name);
@@ -285,7 +293,7 @@ public sealed class SemanticProjectContext
     }
 
     private static (HashSet<SyntaxTree> Carried, List<string> Warnings) DecideCarriedTrees(
-        CSharpCompilation compilation,
+        SemanticModelCache models,
         IReadOnlyList<SyntaxTree> trees,
         string generatedRootNamespace,
         IReadOnlySet<string> artifactTypeNames,
@@ -297,7 +305,7 @@ public sealed class SemanticProjectContext
         foreach (var tree in trees)
         {
             var root = (CompilationUnitSyntax)tree.GetRoot();
-            var model = compilation.GetSemanticModel(tree);
+            var model = models.For(tree);
             var declaredTypes = root.DescendantNodes().OfType<BaseTypeDeclarationSyntax>()
                 .Select(d => model.GetDeclaredSymbol(d))
                 .OfType<INamedTypeSymbol>()
@@ -455,10 +463,10 @@ public sealed class SemanticProjectContext
     /// <c>#nullable disable</c>: the generated project enables them, and code written without them
     /// would otherwise be a page of CS86xx warnings it never had.
     /// </summary>
-    private static string RenderCarriedFile(CSharpCompilation compilation, SyntaxTree tree, bool nullableDisable)
+    private static string RenderCarriedFile(SemanticModelCache models, SyntaxTree tree, bool nullableDisable)
     {
         var root = (CompilationUnitSyntax)tree.GetRoot();
-        var model = compilation.GetSemanticModel(tree);
+        var model = models.For(tree);
         var dead = root.DescendantNodes().OfType<UsingDirectiveSyntax>()
             .Where(u => u.Name is { } name && model.GetSymbolInfo(name).Symbol switch
             {

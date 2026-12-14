@@ -178,7 +178,7 @@ public sealed partial class HandlerBodyRewriter
             _ => null,
         };
 
-        var snapshot = target.Requirements.Snapshot();
+        var snapshot = target.Checkpoint();
         RewrittenStatement translated;
         var ok = body switch
         {
@@ -189,9 +189,9 @@ public sealed partial class HandlerBodyRewriter
         };
 
         // The delegate runs on its own: nothing in it can be awaited by the method around it.
-        if (!ok || translated.RequiresAsync || (target.Requirements.RequiresAsync && !snapshot.Async))
+        if (!ok || translated.RequiresAsync || (target.Requirements.RequiresAsync && !snapshot.RequiresAsync))
         {
-            target.Requirements.Restore(snapshot);
+            target.Rollback(snapshot);
             return false;
         }
 

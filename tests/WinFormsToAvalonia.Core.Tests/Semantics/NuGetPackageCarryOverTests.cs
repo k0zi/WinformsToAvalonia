@@ -121,6 +121,42 @@ public class NuGetPackageCarryOverTests
         Assert.Contains(context.NotCarriedPackages.Select(p => p.Message), w => w.Contains("'Acme.Math'") && w.Contains("built on System.Windows.Forms"));
     }
 
+    /// <summary>A CA1416 at every call in a project that has to build warning-free.</summary>
+    [Fact]
+    public void WindowsOnlyPackage_IsReported_AndItsUserStaysBehind()
+    {
+        using var fixture = TempProjectFixture.Create();
+        var packages = fixture.PathTo("packages");
+        FakePackage.Write(
+            packages, "Acme.Math", "1.2.0", "net8.0",
+            "[assembly: System.Runtime.Versioning.SupportedOSPlatform(\"windows\")]\n" + MathSource);
+
+        var context = Build(fixture, """<PackageReference Include="Acme.Math" Version="1.2.0" />""", packages);
+
+        Assert.Empty(context.CarriedPackages);
+        Assert.DoesNotContain(context.CarriedFiles, f => f.RelativePath == "Services/Doubler.cs");
+        Assert.Contains(context.NotCarriedPackages.Select(p => p.Message), w => w.Contains("'Acme.Math'") && w.Contains("platform-specific"));
+    }
+
+    /// <summary>
+    /// Refused by name before the store is asked - even one that is on disk - because asking means
+    /// downloading hundreds of megabytes when it is not, to refuse it anyway.
+    /// </summary>
+    [Theory]
+    [InlineData("DevExpress.Win.Grid")]
+    [InlineData("Telerik.UI.for.WinForms.AllControls")]
+    public void WinFormsControlSuite_IsRefusedByName(string id)
+    {
+        using var fixture = TempProjectFixture.Create();
+        var packages = fixture.PathTo("packages");
+        FakePackage.Write(packages, id, "1.0.0", "net8.0", "namespace Vendor { public class Grid { } }");
+
+        var context = Build(fixture, $"""<PackageReference Include="{id}" Version="1.0.0" />""", packages);
+
+        Assert.Empty(context.CarriedPackages);
+        Assert.Contains(context.NotCarriedPackages.Select(p => p.Message), w => w.Contains($"'{id}'") && w.Contains("WinForms control suite"));
+    }
+
     [Fact]
     public void MetaPackage_StandsForItsDependencies()
     {

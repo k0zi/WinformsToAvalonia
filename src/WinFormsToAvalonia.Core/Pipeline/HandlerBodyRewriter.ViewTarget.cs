@@ -28,12 +28,8 @@ public sealed partial class HandlerBodyRewriter
         IReadOnlySet<string> trayIconFields,
         IReadOnlyList<DataSourceBindingPlan> dataSourceBindings,
         IReadOnlyList<ListViewRowsPlan> listViewRows,
-        IReadOnlyList<CheckedListPlan> checkedLists) : IRewriteTarget
+        IReadOnlyList<CheckedListPlan> checkedLists) : RewriteTargetState, IRewriteTarget
     {
-        public ProjectStringResources ProjectStrings { get; set; } = ProjectStringResources.None;
-
-        public ProjectSettingsAccess ProjectSettings { get; set; } = ProjectSettingsAccess.None;
-
         public bool IsView => true;
 
         public bool TryResolvePrintDocument(string fieldName, out string documentFieldName)
@@ -94,16 +90,6 @@ public sealed partial class HandlerBodyRewriter
         }
 
         private readonly Dictionary<string, ControlModel> _senderAliases = new(StringComparer.Ordinal);
-
-        public LocalScope Locals { get; } = new();
-
-        public BoundMethodBody? Semantics { get; set; }
-
-        public RewriteRequirements Requirements { get; } = new();
-
-        public Dictionary<string, string> DialogSelections { get; } = new(StringComparer.Ordinal);
-
-        public Dictionary<string, string> DialogSeeds { get; } = new(StringComparer.Ordinal);
 
         /// <summary>
         /// The generated method keeps the original parameter name, so a translated member reads

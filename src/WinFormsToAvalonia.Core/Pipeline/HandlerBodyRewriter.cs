@@ -111,6 +111,22 @@ public sealed partial class HandlerBodyRewriter
     /// <summary>
     /// Rewrites for a View's code-behind, where the controls still exist as fields.
     /// </summary>
+    /// <param name="methodName">The method as the source names it, so the body can be bound in <see cref="ViewRewriteContext.Semantics"/>.</param>
+    public RewrittenBody RewriteForView(
+        string body,
+        FormModel formModel,
+        ViewRewriteContext context,
+        HandlerSignature? signature = null,
+        string? methodName = null) =>
+        Rewrite(
+            body,
+            CreateViewTarget(formModel, signature ?? HandlerSignature.None, context),
+            context.Semantics is { } semantics && methodName is not null ? new SemanticRequest(semantics, methodName, IsHandler: true) : null);
+
+    /// <summary>
+    /// <see cref="RewriteForView(string, FormModel, ViewRewriteContext, HandlerSignature?, string?)"/>
+    /// with the context spelled out - what a test that cares about one or two of them writes.
+    /// </summary>
     public RewrittenBody RewriteForView(
         string body,
         FormModel formModel,
@@ -126,24 +142,29 @@ public sealed partial class HandlerBodyRewriter
         IReadOnlyList<ListViewRowsPlan>? listViewRows = null,
         IReadOnlyList<CheckedListPlan>? checkedLists = null,
         SemanticClassScope? semantics = null,
-        string? methodName = null) =>
-        Rewrite(
+        string? methodName = null)
+    {
+        var empty = new ViewRewriteContext();
+        return RewriteForView(
             body,
-            new ViewTarget(
-                formModel,
-                _controlMappings,
-                navigation ?? ViewNavigationContext.None,
-                signature ?? HandlerSignature.None,
-                dispatcherTimerFields ?? new HashSet<string>(StringComparer.Ordinal),
-                componentFields ?? new HashSet<string>(StringComparer.Ordinal),
-                promotedHelpers ?? new Dictionary<string, HelperCallInfo>(StringComparer.Ordinal),
-                promotedFields ?? new HashSet<string>(StringComparer.Ordinal),
-                viewProperties ?? new Dictionary<string, IReadOnlyList<ViewPropertyInfo>>(StringComparer.Ordinal),
-                trayIconFields ?? new HashSet<string>(StringComparer.Ordinal),
-                dataSourceBindings ?? [],
-                listViewRows ?? [],
-                checkedLists ?? []),
-            semantics is not null && methodName is not null ? new SemanticRequest(semantics, methodName, IsHandler: true) : null);
+            formModel,
+            new ViewRewriteContext
+            {
+                Navigation = navigation ?? empty.Navigation,
+                DispatcherTimerFields = dispatcherTimerFields ?? empty.DispatcherTimerFields,
+                ComponentFields = componentFields ?? empty.ComponentFields,
+                PromotedHelpers = promotedHelpers ?? empty.PromotedHelpers,
+                PromotedFields = promotedFields ?? empty.PromotedFields,
+                ViewProperties = viewProperties ?? empty.ViewProperties,
+                TrayIconFields = trayIconFields ?? empty.TrayIconFields,
+                DataSourceBindings = dataSourceBindings ?? empty.DataSourceBindings,
+                ListViewRows = listViewRows ?? empty.ListViewRows,
+                CheckedLists = checkedLists ?? empty.CheckedLists,
+                Semantics = semantics,
+            },
+            signature,
+            methodName);
+    }
 
     /// <summary>
     /// Rewrites the body of a code-behind <em>helper</em> method, against the same View the
@@ -159,27 +180,10 @@ public sealed partial class HandlerBodyRewriter
     public RewrittenBody RewriteForHelper(
         HelperMethodSignature signature,
         FormModel formModel,
-        ViewNavigationContext navigation,
-        IReadOnlySet<string> dispatcherTimerFields,
-        IReadOnlySet<string> componentFields,
-        IReadOnlyDictionary<string, HelperCallInfo> promotedHelpers,
-        IReadOnlySet<string> promotedFields,
-        IReadOnlyDictionary<string, IReadOnlyList<ViewPropertyInfo>>? viewProperties = null,
-        IReadOnlySet<string>? trayIconFields = null,
-        IReadOnlyList<DataSourceBindingPlan>? dataSourceBindings = null,
-        IReadOnlyList<ListViewRowsPlan>? listViewRows = null,
-        IReadOnlyList<CheckedListPlan>? checkedLists = null,
-        SemanticClassScope? semantics = null,
+        ViewRewriteContext context,
         string? methodName = null)
     {
-        var target = new ViewTarget(
-            formModel, _controlMappings, navigation, HandlerSignature.None,
-            dispatcherTimerFields, componentFields, promotedHelpers, promotedFields,
-            viewProperties ?? new Dictionary<string, IReadOnlyList<ViewPropertyInfo>>(StringComparer.Ordinal),
-            trayIconFields ?? new HashSet<string>(StringComparer.Ordinal),
-            dataSourceBindings ?? [],
-            listViewRows ?? [],
-            checkedLists ?? []);
+        var target = CreateViewTarget(formModel, HandlerSignature.None, context);
 
         foreach (var parameterName in signature.ParameterNames)
         {
@@ -189,8 +193,24 @@ public sealed partial class HandlerBodyRewriter
         return Rewrite(
             signature.BodyText,
             target,
-            semantics is not null && methodName is not null ? new SemanticRequest(semantics, methodName, IsHandler: false) : null);
+            context.Semantics is { } semantics && methodName is not null ? new SemanticRequest(semantics, methodName, IsHandler: false) : null);
     }
+
+    private ViewTarget CreateViewTarget(FormModel formModel, HandlerSignature signature, ViewRewriteContext context) =>
+        new(
+            formModel,
+            _controlMappings,
+            context.Navigation,
+            signature,
+            context.DispatcherTimerFields,
+            context.ComponentFields,
+            context.PromotedHelpers,
+            context.PromotedFields,
+            context.ViewProperties,
+            context.TrayIconFields,
+            context.DataSourceBindings,
+            context.ListViewRows,
+            context.CheckedLists);
 
     /// <summary>
     /// Rewrites for a promoted [RelayCommand], where every control property the body may touch
@@ -306,10 +326,13 @@ public sealed partial class HandlerBodyRewriter
         // What each migrated statement recorded, and the requirements as they stood before it -
         // kept per statement so the trailing-local trim below can give back exactly what the
         // statements it drops had asked for.
-        var perStatement = new List<(RewrittenStatement Rewritten, (bool, string[], string[], string[]) Before)>();
+        var perStatement = new List<(RewrittenStatement Rewritten, RewriteCheckpoint Before)>();
+
+        // Which statement recorded each dialog seed still waiting for the call that spends it.
+        var unspentSeedOrigins = new Dictionary<string, int>(StringComparer.Ordinal);
         for (var i = 0; i < translatableCount; i++)
         {
-            var snapshot = target.Requirements.Snapshot();
+            var snapshot = target.Checkpoint();
 
             // A guard clause is matched off the body rather than through the statement grammar,
             // for the same reason the DialogResult tail above is: what it does - leave a value in
@@ -320,7 +343,7 @@ public sealed partial class HandlerBodyRewriter
             {
                 // Undo anything a half-translated expression recorded, or the method could end up
                 // `async` with nothing to await.
-                target.Requirements.Restore(snapshot);
+                target.Rollback(snapshot);
                 break;
             }
 
@@ -329,13 +352,37 @@ public sealed partial class HandlerBodyRewriter
             // the prefix before it still comes across.
             if (!target.AllowsAsync && (rewritten.RequiresAsync || target.Requirements.RequiresAsync))
             {
-                target.Requirements.Restore(snapshot);
+                target.Rollback(snapshot);
                 break;
+            }
+
+            foreach (var field in target.DialogSeeds.Keys.Where(k => !snapshot.DialogSeeds.Any(e => e.Key == k)))
+            {
+                unspentSeedOrigins[field] = i;
+            }
+
+            foreach (var field in unspentSeedOrigins.Keys.Where(k => !target.DialogSeeds.ContainsKey(k)).ToList())
+            {
+                unspentSeedOrigins.Remove(field);
             }
 
             migrated.Add(rewritten.Text);
             perStatement.Add((rewritten, snapshot));
             migratedCount++;
+        }
+
+        // An absorbed seed emitted nothing: only the dialog call that takes it as an argument carries
+        // it. One that no translated call spent - the call is past the end of the prefix, or the
+        // handler never opens the dialog - would vanish from the code *and* from the remainder,
+        // which starts after it. So the prefix ends at the first such seed instead, and the
+        // assignment stays visible in the TODO with everything after it.
+        if (unspentSeedOrigins.Count > 0)
+        {
+            var cut = unspentSeedOrigins.Values.Min();
+            target.Rollback(perStatement[cut].Before);
+            migrated.RemoveRange(cut, migrated.Count - cut);
+            perStatement.RemoveRange(cut, perStatement.Count - cut);
+            migratedCount = cut;
         }
 
         // The tail closes the window, so it may only follow a *complete* prefix: appending it to
@@ -361,7 +408,7 @@ public sealed partial class HandlerBodyRewriter
             {
                 migratedCount--;
                 migrated.RemoveAt(migrated.Count - 1);
-                target.Requirements.Restore(perStatement[migratedCount].Before);
+                target.Rollback(perStatement[migratedCount].Before);
                 perStatement.RemoveAt(migratedCount);
             }
         }
@@ -455,7 +502,7 @@ public sealed partial class HandlerBodyRewriter
             return false;
         }
 
-        var snapshot = target.Requirements.Snapshot();
+        var snapshot = target.Checkpoint();
         var usings = new HashSet<string>(StringComparer.Ordinal);
         var fallbackKeys = new HashSet<string>(StringComparer.Ordinal);
 
@@ -470,7 +517,7 @@ public sealed partial class HandlerBodyRewriter
         if (index == statements.Count
             || !TryTranslatePlainStatements(statements.Take(index), target, usings, fallbackKeys, out var prefix))
         {
-            target.Requirements.Restore(snapshot);
+            target.Rollback(snapshot);
             return false;
         }
 
@@ -488,24 +535,24 @@ public sealed partial class HandlerBodyRewriter
             || !target.TryResolveEventArgsParameter(
                 cancelTarget.Expression, "WindowClosingEventArgs", out var argsParameterName))
         {
-            target.Requirements.Restore(snapshot);
+            target.Rollback(snapshot);
             return false;
         }
 
         var conditionText = "";
         if (condition is not null && !TryRewriteExpression(condition, target, out conditionText))
         {
-            target.Requirements.Restore(snapshot);
+            target.Rollback(snapshot);
             return false;
         }
 
-        var beforeCancel = target.Requirements.Snapshot();
+        var beforeCancel = target.Checkpoint();
         if (!TryRewriteExpression(cancel.Right, target, out var cancelText)
             || !target.Requirements.RequiresAsync)
         {
             // Nothing awaited: the ordinary statement loop handles this body perfectly well, and
             // restructuring it would only add a guard field nobody needs.
-            target.Requirements.Restore(snapshot);
+            target.Rollback(snapshot);
             return false;
         }
 
@@ -651,13 +698,13 @@ public sealed partial class HandlerBodyRewriter
         {
             // As in TryTranslatePlainStatements: what matters is whether *this* statement awaits,
             // which is the difference across it - the confirmation has already set the flag.
-            var snapshot = target.Requirements.Snapshot();
+            var snapshot = target.Checkpoint();
             var wasAsync = target.Requirements.RequiresAsync;
             if (!TryRewriteStatement(statement, target, out var rewritten)
                 || rewritten.RequiresAsync
                 || (target.Requirements.RequiresAsync && !wasAsync))
             {
-                target.Requirements.Restore(snapshot);
+                target.Rollback(snapshot);
                 firstUntranslated = statement;
                 return translated;
             }
@@ -691,13 +738,13 @@ public sealed partial class HandlerBodyRewriter
             // Requirements accumulate across the whole body, so "did *this* statement await?" is
             // the difference across it - not the flag's absolute value, which the confirmation
             // itself has already set by the time the tail is translated.
-            var snapshot = target.Requirements.Snapshot();
+            var snapshot = target.Checkpoint();
             var wasAsync = target.Requirements.RequiresAsync;
             if (!TryRewriteStatement(statement, target, out var rewritten)
                 || rewritten.RequiresAsync
                 || (target.Requirements.RequiresAsync && !wasAsync))
             {
-                target.Requirements.Restore(snapshot);
+                target.Rollback(snapshot);
                 return false;
             }
 
@@ -812,13 +859,13 @@ public sealed partial class HandlerBodyRewriter
 
     private static bool TryRewriteStatement(StatementSyntax statement, IRewriteTarget target, out RewrittenStatement rewritten)
     {
-        var snapshot = target.Requirements.Snapshot();
+        var snapshot = target.Checkpoint();
         if (TryRewriteStatementCore(statement, target, out rewritten))
         {
             return true;
         }
 
-        target.Requirements.Restore(snapshot);
+        target.Rollback(snapshot);
         return TryPassThroughStatement(statement, target, out rewritten);
     }
 

@@ -35,18 +35,30 @@ public sealed record StartupFormResolution(DesignerFilePairing? Form, string? Wa
 /// </remarks>
 public sealed class StartupFormLocator
 {
-    public StartupFormResolution Locate(WinFormsProjectModel project, IReadOnlyList<DesignerFilePairing> forms) =>
-        Locate(
+    /// <param name="sources">The run's parsed sources, so no file is parsed again here; a private one when null.</param>
+    public StartupFormResolution Locate(
+        WinFormsProjectModel project, IReadOnlyList<DesignerFilePairing> forms, SourceCache? sources = null)
+    {
+        var cache = sources ?? new SourceCache();
+        return Locate(
             project.CompileFiles
                 .Order(StringComparer.Ordinal)
                 .Where(File.Exists)
-                .Select(path => (path, SourceFileReader.ReadAllText(path))),
+                .Select(path => (path, cache.Text(path), (Func<SyntaxNode>)(() => cache.Tree(path).GetRoot()))),
             forms);
+    }
 
     /// <param name="sources">Every compiled source file, as (path, text), in a stable order.</param>
     /// <param name="forms">The Forms this run converts - the only valid answers.</param>
     public StartupFormResolution Locate(
         IEnumerable<(string Path, string Text)> sources,
+        IReadOnlyList<DesignerFilePairing> forms) =>
+        Locate(
+            sources.Select(s => (s.Path, s.Text, (Func<SyntaxNode>)(() => CSharpSyntaxTree.ParseText(s.Text, path: s.Path).GetRoot()))),
+            forms);
+
+    private StartupFormResolution Locate(
+        IEnumerable<(string Path, string Text, Func<SyntaxNode> Root)> sources,
         IReadOnlyList<DesignerFilePairing> forms)
     {
         if (forms.Count == 0)
@@ -55,7 +67,7 @@ public sealed class StartupFormLocator
         }
 
         var calls = new List<RunCall>();
-        foreach (var (path, text) in sources)
+        foreach (var (path, text, parse) in sources)
         {
             // Cheap pre-filter: most files in a project never mention it, and parsing them all a
             // second time (the locator already did once) is the only real cost here.
@@ -64,7 +76,7 @@ public sealed class StartupFormLocator
                 continue;
             }
 
-            var root = CSharpSyntaxTree.ParseText(text, path: path).GetRoot();
+            var root = parse();
             foreach (var invocation in root.DescendantNodes().OfType<InvocationExpressionSyntax>())
             {
                 if (IsApplicationRun(invocation))

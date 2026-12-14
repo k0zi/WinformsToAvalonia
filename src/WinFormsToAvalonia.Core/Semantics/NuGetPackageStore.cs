@@ -29,13 +29,16 @@ public sealed partial class NuGetPackageStore
     private readonly IReadOnlyList<string> _globalFolders;
     private readonly string? _downloadCache;
     private readonly ConversionLog _log;
+    private readonly CancellationToken _cancellationToken;
     private readonly Dictionary<string, string?> _located = new(StringComparer.OrdinalIgnoreCase);
 
-    private NuGetPackageStore(IReadOnlyList<string> globalFolders, string? downloadCache, ConversionLog? log = null)
+    private NuGetPackageStore(
+        IReadOnlyList<string> globalFolders, string? downloadCache, ConversionLog? log = null, CancellationToken cancellationToken = default)
     {
         _globalFolders = globalFolders;
         _downloadCache = downloadCache;
         _log = log ?? ConversionLog.None;
+        _cancellationToken = cancellationToken;
     }
 
     /// <summary>Never finds anything: the conversion behaves as if the project had no packages.</summary>
@@ -43,7 +46,11 @@ public sealed partial class NuGetPackageStore
 
     /// <summary>The machine's NuGet folders, plus downloading when <paramref name="allowDownload"/>.</summary>
     /// <param name="log">Told where each package was found - and, above all, about every download.</param>
-    public static NuGetPackageStore Default(bool allowDownload, ConversionLog? log = null)
+    /// <param name="cancellationToken">
+    /// Ctrl+C: a download is the one step that can take minutes, so it is the one that listens.
+    /// A cancelled download is not a failed one - it propagates instead of leaving the package out.
+    /// </param>
+    public static NuGetPackageStore Default(bool allowDownload, ConversionLog? log = null, CancellationToken cancellationToken = default)
     {
         var global = Environment.GetEnvironmentVariable("NUGET_PACKAGES") is { Length: > 0 } configured
             ? configured
@@ -53,7 +60,7 @@ public sealed partial class NuGetPackageStore
             ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinFormsToAvalonia", "packages")
             : null;
 
-        return new NuGetPackageStore([global], cache, log);
+        return new NuGetPackageStore([global], cache, log, cancellationToken);
     }
 
     /// <summary>Only the given folders, laid out like the global packages folder (<c>id/version/</c>, lower case).</summary>
@@ -205,7 +212,7 @@ public sealed partial class NuGetPackageStore
 
         try
         {
-            using var package = Fetch($"{FlatContainer}/{lowerId}/{lowerVersion}/{lowerId}.{lowerVersion}.nupkg");
+            using var package = Fetch($"{FlatContainer}/{lowerId}/{lowerVersion}/{lowerId}.{lowerVersion}.nupkg", _cancellationToken);
             using (var archive = new ZipArchive(package, ZipArchiveMode.Read))
             {
                 ExtractCompileAssets(archive, staging);
@@ -226,8 +233,8 @@ public sealed partial class NuGetPackageStore
 
             return IsComplete(target) ? target : null;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException
-            or InvalidDataException or UnauthorizedAccessException)
+        catch (Exception ex) when ((ex is HttpRequestException or TaskCanceledException or IOException
+            or InvalidDataException or UnauthorizedAccessException) && !_cancellationToken.IsCancellationRequested)
         {
             _log.Detail($"NuGet {id} {normalized}: download failed ({ex.GetType().Name}: {ex.Message})");
             return null;
@@ -253,23 +260,25 @@ public sealed partial class NuGetPackageStore
     /// Synchronous on purpose: the pipeline is, and <see cref="HttpClient.Send(HttpRequestMessage)"/>
     /// avoids blocking on a task.
     /// </summary>
-    private static MemoryStream Fetch(string url)
+    private static MemoryStream Fetch(string url, CancellationToken cancellationToken)
     {
         for (var attempt = 1; ; attempt++)
         {
             try
             {
-                using var response = Http.Send(new HttpRequestMessage(HttpMethod.Get, url));
+                using var response = Http.Send(new HttpRequestMessage(HttpMethod.Get, url), cancellationToken);
                 var status = (int)response.StatusCode;
                 if ((status == 429 || status >= 500) && attempt < DownloadAttempts)
                 {
-                    Thread.Sleep(TimeSpan.FromSeconds(attempt));
+                    cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(attempt));
+                    cancellationToken.ThrowIfCancellationRequested();
                     continue;
                 }
 
                 response.EnsureSuccessStatusCode();
                 var buffer = new MemoryStream();
-                using (var content = response.Content.ReadAsStream())
+                // Send has already read the body (ResponseContentRead), so this copy is from memory.
+                using (var content = response.Content.ReadAsStream(cancellationToken))
                 {
                     content.CopyTo(buffer);
                 }
@@ -279,7 +288,8 @@ public sealed partial class NuGetPackageStore
             }
             catch (HttpRequestException ex) when (ex.StatusCode is null && attempt < DownloadAttempts)
             {
-                Thread.Sleep(TimeSpan.FromSeconds(attempt));
+                cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(attempt));
+                cancellationToken.ThrowIfCancellationRequested();
             }
         }
     }

@@ -29,6 +29,7 @@ public sealed class AnalyzeCommand : Command<AnalyzeCommandSettings>
         var failures = 0;
         foreach (var projectPath in projectPaths)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!File.Exists(projectPath))
             {
                 AnsiConsole.MarkupLine(

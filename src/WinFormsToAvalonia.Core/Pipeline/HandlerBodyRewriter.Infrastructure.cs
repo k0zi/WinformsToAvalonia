@@ -177,6 +177,60 @@ public sealed partial class HandlerBodyRewriter
         }
     }
 
+    /// <summary>
+    /// The per-run state every <see cref="IRewriteTarget"/> carries the same way, whatever the body
+    /// is being translated for - scoped to a single Rewrite call, like the target itself.
+    /// </summary>
+    private abstract class RewriteTargetState
+    {
+        public ProjectStringResources ProjectStrings { get; set; } = ProjectStringResources.None;
+
+        public ProjectSettingsAccess ProjectSettings { get; set; } = ProjectSettingsAccess.None;
+
+        public LocalScope Locals { get; } = new();
+
+        public BoundMethodBody? Semantics { get; set; }
+
+        public RewriteRequirements Requirements { get; } = new();
+
+        public Dictionary<string, string> DialogSelections { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, string> DialogSeeds { get; } = new(StringComparer.Ordinal);
+
+        public RewriteCheckpoint Checkpoint() => new(Requirements.Snapshot(), [.. DialogSeeds], [.. DialogSelections]);
+
+        public void Rollback(RewriteCheckpoint checkpoint)
+        {
+            Requirements.Restore(checkpoint.Requirements);
+            Reset(DialogSeeds, checkpoint.DialogSeeds);
+            Reset(DialogSelections, checkpoint.DialogSelections);
+
+            static void Reset(Dictionary<string, string> target, KeyValuePair<string, string>[] entries)
+            {
+                target.Clear();
+                foreach (var (key, value) in entries)
+                {
+                    target[key] = value;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Everything a translation attempt may have recorded on its target before it turned out to be
+    /// untranslatable: the requirements, the dialog seeds waiting for their call and the dialog
+    /// results in scope. Taken before an attempt and rolled back after a refusal, all three
+    /// together - restoring only the requirements once let a refused statement keep a seed it had
+    /// absorbed, or drop one it had spent.
+    /// </summary>
+    private readonly record struct RewriteCheckpoint(
+        (bool Async, string[] Usings, string[] Fallbacks, string[] Dialogs) Requirements,
+        KeyValuePair<string, string>[] DialogSeeds,
+        KeyValuePair<string, string>[] DialogSelections)
+    {
+        public bool RequiresAsync => Requirements.Async;
+    }
+
     /// <summary>Where the rewritten body is going to live, and what a control property means there.</summary>
     private interface IRewriteTarget
     {
@@ -188,6 +242,11 @@ public sealed partial class HandlerBodyRewriter
 
         /// <summary>Locals declared so far. Mutable, and scoped to a single Rewrite call.</summary>
         LocalScope Locals { get; }
+
+        /// <summary>The state to return to if what is translated next refuses - see <see cref="RewriteCheckpoint"/>.</summary>
+        RewriteCheckpoint Checkpoint();
+
+        void Rollback(RewriteCheckpoint checkpoint);
 
         /// <summary>The body bound to the semantic model, when the project could be compiled - null otherwise.</summary>
         BoundMethodBody? Semantics { get; set; }

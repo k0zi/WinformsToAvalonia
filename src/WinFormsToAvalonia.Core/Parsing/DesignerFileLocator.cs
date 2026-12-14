@@ -31,9 +31,12 @@ public sealed class DesignerFileLocator
     /// a vendor's <c>MetroForm</c> → <c>Form</c>, from a <c>--mappings</c> file. Syntax cannot follow
     /// a base class into a referenced assembly, so without this a Form deriving from one is skipped.
     /// </param>
+    /// <param name="sources">The run's parsed sources; a private one when null.</param>
     public IReadOnlyList<DesignerFilePairing> Locate(
-        WinFormsProjectModel project, IReadOnlyDictionary<string, string>? externalBaseTypes = null)
+        WinFormsProjectModel project, IReadOnlyDictionary<string, string>? externalBaseTypes = null, SourceCache? sources = null)
     {
+        sources ??= new SourceCache();
+
         // Parse every compile file exactly once: the same trees back both the per-group
         // classification below and the project-wide base-type map the transitive walk needs.
         var treesByFile = new Dictionary<string, SyntaxTree>(StringComparer.Ordinal);
@@ -41,7 +44,7 @@ public sealed class DesignerFileLocator
         {
             if (!treesByFile.ContainsKey(file) && File.Exists(file))
             {
-                treesByFile[file] = CSharpSyntaxTree.ParseText(SourceFileReader.ReadAllText(file), path: file);
+                treesByFile[file] = sources.Tree(file);
             }
         }
 

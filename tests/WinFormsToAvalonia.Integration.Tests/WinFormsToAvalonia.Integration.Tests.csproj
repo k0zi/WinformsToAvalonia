@@ -13,6 +13,14 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Every test here shells out to `dotnet build`, which is itself parallel (-m): one test class
+         per core meant cores-squared MSBuild nodes competing for CPU and the shared NuGet cache,
+         and builds running into DotnetRunner's timeout on a busy machine. Half the cores keeps the
+         suite as fast while leaving each build room to run. -->
+    <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- SampleApps/** are inert WinForms fixture files parsed by our own loader/tests -
          they must never be compiled as part of this test project itself. -->
     <Compile Remove="SampleApps/**/*.cs" />

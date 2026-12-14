@@ -4,6 +4,20 @@ using WinFormsToAvalonia.Cli.Commands;
 
 var app = new CommandApp();
 
+// The first Ctrl+C asks the conversion to stop at its next safe point - between artifacts, or
+// inside a NuGet download - which is never in the middle of writing the output: a half-written
+// folder without its manifest makes the next run treat every file as user-edited. A second
+// Ctrl+C is the user insisting, and ends the process the ordinary way.
+using var cancellation = new CancellationTokenSource();
+Console.CancelKeyPress += (_, e) =>
+{
+    if (!cancellation.IsCancellationRequested)
+    {
+        e.Cancel = true;
+        cancellation.Cancel();
+    }
+};
+
 app.Configure(config =>
 {
     // The name the tool is installed under, so every usage line and example in --help reads the
@@ -14,6 +28,12 @@ app.Configure(config =>
     // crash: one line saying what went wrong, and the stack trace only when --trace asked for it.
     config.SetExceptionHandler((exception, _) =>
     {
+        if (exception is OperationCanceledException && cancellation.IsCancellationRequested)
+        {
+            AnsiConsole.MarkupLine("[yellow]Cancelled.[/] Nothing more was written.");
+            return 130;
+        }
+
         if (args.Contains("--trace", StringComparer.Ordinal))
         {
             AnsiConsole.WriteException(exception);
@@ -44,4 +64,4 @@ app.Configure(config =>
         .WithExample("list-mappings", "--filter", "Box");
 });
 
-return app.Run(args);
+return app.Run(args, cancellation.Token);

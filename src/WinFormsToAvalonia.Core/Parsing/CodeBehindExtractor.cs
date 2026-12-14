@@ -15,13 +15,13 @@ namespace WinFormsToAvalonia.Core.Parsing;
 /// </remarks>
 public sealed class CodeBehindExtractor
 {
-    public RawCodeBehind? Extract(string? primaryFilePath)
+    public RawCodeBehind? Extract(string? primaryFilePath, SourceCache? sources = null)
     {
         if (primaryFilePath is null || !File.Exists(primaryFilePath))
         {
             return null;
         }
 
-        return new RawCodeBehind(primaryFilePath, SourceFileReader.ReadAllText(primaryFilePath));
+        return new RawCodeBehind(primaryFilePath, sources?.Text(primaryFilePath) ?? SourceFileReader.ReadAllText(primaryFilePath));
     }
 }

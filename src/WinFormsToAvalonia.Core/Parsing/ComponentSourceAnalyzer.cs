@@ -46,8 +46,10 @@ public static class ComponentSourceAnalyzer
         IReadOnlySet<string> winFormsTypeNames,
         IReadOnlySet<string> otherProjectClassNames,
         out CarriedOverComponent component,
-        out string reason)
+        out string reason,
+        SourceCache? sources = null)
     {
+        sources ??= new SourceCache();
         component = null!;
         reason = "";
 
@@ -67,7 +69,7 @@ public static class ComponentSourceAnalyzer
 
         foreach (var path in sourcePaths)
         {
-            var root = CSharpSyntaxTree.ParseText(SourceFileReader.ReadAllText(path), path: path).GetRoot();
+            var root = sources.Tree(path).GetRoot();
 
             if (root.ContainsDiagnostics)
             {

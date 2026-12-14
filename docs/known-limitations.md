@@ -145,6 +145,14 @@ contributors know what to expect and where to look before filing a duplicate iss
   - A shape that is neither a declared field nor a known value type is now **reported by name**
     instead of quietly becoming a control.
 
+- **A control named after a C# keyword is renamed: `@event` becomes `event_`.** C# allows the
+  verbatim name; nothing in the generated project does. Even an escaping converter could not help:
+  Avalonia's own name generator turns `x:Name="event"` into `internal TextBox event;`, which does not
+  compile. So every `@keyword` the Form's own files *declare* - a field, a local, a parameter, in the
+  designer, the code-behind and its base Forms alike - is renamed before anything reads them, and
+  the conversion report names each one. A `@keyword` that only *refers* to a member declared
+  elsewhere is left alone: that name is not this conversion's to change.
+
 - **`Items.Add`/`DropDownItems.Add`/`Columns.Add` are now parsed.**
   `DesignerSyntaxWalker.HandleInvocation` generalized its collection-name check from just
   `"Controls"` to `"Controls" or "Items" or "DropDownItems" or "Columns"` - `ToolStripItem`s

@@ -2501,11 +2501,7 @@ public class HandlerBodyRewriterTests
         var result = Rewriter.RewriteForHelper(
             new HelperMethodSignature("void", "(bool busy)", ["busy"], "this.startButton.Enabled = !busy;", IsAsync: false),
             form,
-            ViewNavigationContext.None,
-            new HashSet<string>(StringComparer.Ordinal),
-            new HashSet<string>(StringComparer.Ordinal),
-            new Dictionary<string, HelperCallInfo>(StringComparer.Ordinal),
-            new HashSet<string>(StringComparer.Ordinal));
+            new ViewRewriteContext());
 
         Assert.Equal(["startButton.IsEnabled = !busy;"], result.MigratedStatements);
         Assert.True(result.IsComplete);
@@ -2520,11 +2516,7 @@ public class HandlerBodyRewriterTests
         var result = Rewriter.RewriteForHelper(
             new HelperMethodSignature("void", "()", [], "this.statusLabel.Text = e.ProgressPercentage.ToString();", IsAsync: false),
             form,
-            ViewNavigationContext.None,
-            new HashSet<string>(StringComparer.Ordinal),
-            new HashSet<string>(StringComparer.Ordinal),
-            new Dictionary<string, HelperCallInfo>(StringComparer.Ordinal),
-            new HashSet<string>(StringComparer.Ordinal));
+            new ViewRewriteContext());
 
         Assert.Empty(result.MigratedStatements);
     }
@@ -2846,6 +2838,27 @@ public class HandlerBodyRewriterTests
             "this.colorDialog1.Color = SomeHelper.PickAColour();", form, Navigation());
 
         Assert.Empty(result.MigratedStatements);
+    }
+
+    /// <summary>
+    /// An absorbed seed is only carried by the dialog call that spends it. When the prefix stops
+    /// before that call, the seed statement emitted nothing and the remainder starts after it - so
+    /// it vanished from both the code and the TODO comment. It has to stay with the remainder.
+    /// </summary>
+    [Theory]
+    [InlineData("SomeHelper.PrepareTheDialog();\nif (this.colorDialog1.ShowDialog(this) == DialogResult.OK) { }")]
+    [InlineData("this.plainPanel.Tag = SomeHelper.Unknown();")]
+    // Seeding a dialog another handler opens: there is no call here to carry it at all.
+    [InlineData("")]
+    public void RewriteForView_SeedWhoseDialogCallDidNotTranslate_StaysInTheRemainder(string rest)
+    {
+        var form = FormWith(("colorDialog1", "ColorDialog"), ("plainPanel", "Panel"));
+
+        var result = Rewriter.RewriteForView(
+            "this.plainPanel.Visible = true;\nthis.colorDialog1.Color = Color.Red;\n" + rest, form, Navigation());
+
+        Assert.Equal(["plainPanel.IsVisible = true;"], result.MigratedStatements);
+        Assert.StartsWith("this.colorDialog1.Color = Color.Red;", result.RemainingBody);
     }
 
     /// <summary>A colour the evaluator cannot resolve to a literal is refused, as in the AXAML.</summary>

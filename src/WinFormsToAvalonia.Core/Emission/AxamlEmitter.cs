@@ -286,31 +286,7 @@ public sealed class AxamlEmitter
 
         if (mapped.Status != MappingStatus.Direct && !treatAsFallback)
         {
-            // Converted, just not as an element - a ContextMenuStrip is emitted onto its owner,
-            // a ToolStripControlHost is replaced by what it hosted. Nothing is lost, so it is not
-            // a TODO and not a warning; it belongs in the "converted differently" list.
-            if (mapped.Disposition == UnsupportedDisposition.FeatureElsewhere)
-            {
-                state.ConvertedElsewhereCount++;
-                state.ConvertedElsewhereNotes.AddRange(mapped.Warnings);
-                return;
-            }
-
-            var reason = mapped.Status == MappingStatus.Fallback
-                ? $"requires the bundled fallback control '{mapped.FallbackTemplateKey}' (skipped: --no-fallback-controls)"
-                : "has no Avalonia mapping";
-            var message = $"field '{control.FieldName}' ({control.ClrTypeName}) {reason}: {string.Join(" ", mapped.Warnings)}";
-            builder.Comment($"TODO(Winforms2Avalonia): {message} - not emitted.");
-            state.Warnings.Add(message);
-            if (mapped.Status == MappingStatus.Fallback)
-            {
-                state.FallbackCount++;
-            }
-            else
-            {
-                state.UnsupportedCount++;
-            }
-
+            ReportNotEmitted(builder, control, mapped, state);
             return;
         }
 
@@ -349,6 +325,58 @@ public sealed class AxamlEmitter
 
         builder.OpenElement(elementName);
 
+        EmitAttributes(builder, control, mapped, elementName, treatAsFallback, isItemOfParent, state);
+
+        EmitChildElements(builder, control, mapped, elementName, emitFallbackControls, state);
+
+        builder.CloseElement();
+    }
+
+    /// <summary>
+    /// A control that gets no element: converted somewhere else (said in the "converted
+    /// differently" list), or not convertible at all (a TODO comment where it would have been).
+    /// </summary>
+    private static void ReportNotEmitted(AxamlDocumentBuilder builder, ControlModel control, MappedControl mapped, EmissionState state)
+    {
+        // Converted, just not as an element - a ContextMenuStrip is emitted onto its owner,
+        // a ToolStripControlHost is replaced by what it hosted. Nothing is lost, so it is not
+        // a TODO and not a warning; it belongs in the "converted differently" list.
+        if (mapped.Disposition == UnsupportedDisposition.FeatureElsewhere)
+        {
+            state.ConvertedElsewhereCount++;
+            state.ConvertedElsewhereNotes.AddRange(mapped.Warnings);
+            return;
+        }
+
+        var reason = mapped.Status == MappingStatus.Fallback
+            ? $"requires the bundled fallback control '{mapped.FallbackTemplateKey}' (skipped: --no-fallback-controls)"
+            : "has no Avalonia mapping";
+        var message = $"field '{control.FieldName}' ({control.ClrTypeName}) {reason}: {string.Join(" ", mapped.Warnings)}";
+        builder.Comment($"TODO(Winforms2Avalonia): {message} - not emitted.");
+        state.Warnings.Add(message);
+        if (mapped.Status == MappingStatus.Fallback)
+        {
+            state.FallbackCount++;
+        }
+        else
+        {
+            state.UnsupportedCount++;
+        }
+    }
+
+    /// <summary>
+    /// Every attribute of the element, in output order: name and position, the mapper's own, the
+    /// bindings and events, then the universal passes - each skipping a name already written.
+    /// </summary>
+    private void EmitAttributes(
+        AxamlDocumentBuilder builder,
+        ControlModel control,
+        MappedControl mapped,
+        string elementName,
+        bool treatAsFallback,
+        bool isItemOfParent,
+        EmissionState state)
+    {
         // A designer local or a synthesized element has no field, and its key is not an identifier.
         if (mapped.SupportsName && !control.IsDesignerLocal)
         {
@@ -457,7 +485,20 @@ public sealed class AxamlEmitter
 
         EmitVisualStyleAttributes(builder, control.Properties, supportedStyles, emittedAttributeNames, emittedAttributeNames);
         EmitPointerInputAttributes(builder, control, mapped, elementName, emittedAttributeNames, state);
+    }
 
+    /// <summary>
+    /// Everything inside the element: context menu, nested specs, items, icon, regions, children.
+    /// Called only once <see cref="EmitAttributes"/> is done - the first child closes the start tag.
+    /// </summary>
+    private void EmitChildElements(
+        AxamlDocumentBuilder builder,
+        ControlModel control,
+        MappedControl mapped,
+        string elementName,
+        bool emitFallbackControls,
+        EmissionState state)
+    {
         // Every attribute is written by now, and that ordering is load-bearing rather than
         // tidy: AxamlDocumentBuilder.Attribute appends to the raw text, so the first child
         // element closes the parent's start tag and any attribute written afterwards lands
@@ -512,8 +553,6 @@ public sealed class AxamlEmitter
                 builder.CloseElement();
             }
         }
-
-        builder.CloseElement();
     }
 
     /// <summary>

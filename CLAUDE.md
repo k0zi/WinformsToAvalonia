@@ -72,7 +72,12 @@ second argument: the UserControls of the projects *this* csproj `ProjectReferenc
 into their View names before anything is converted, plus the generated `ProjectReference`s to
 match. Options are the user's intent, so this is a parameter, not a field on `ConversionOptions`.
 
-1. **Parsing** (`Core/Parsing`) — `WinFormsProjectLoader` (legacy vs SDK-style csproj) →
+1. **Parsing** (`Core/Parsing`) — every stage that reads a source file - discovery, the startup
+   search, the semantic compilation, the component/model carry-over, each artifact's parse - goes
+   through the run's one `SourceCache` (read and parsed once; per run, never static). An artifact's
+   files are read through `KeywordIdentifierRenamer` first: a declared `@event` becomes `event_`,
+   because Avalonia's name generator writes `x:Name="event"` as an unescaped field.
+   `WinFormsProjectLoader` (legacy vs SDK-style csproj) →
    `DesignerFileLocator` (classifies each type as Form/UserControl/Component from its base list,
    followed transitively through the project's *own* classes so `: MyBaseForm` resolves; a base
    type from a referenced assembly stays `Other` but is reported, not dropped) →
@@ -507,6 +512,9 @@ not by building.
   the only assignment allowed to vanish, and it may only absorb a value it can actually translate:
   the rewriter has no warning channel, so absorbing one it cannot would be a silent loss. Refusing
   is the honest fallback even though the prefix rule makes it cost the rest of the handler.
+  "Carried" means *by a translated call*: a seed whose `ShowDialog` lies past the end of the prefix
+  (or that a handler sets for a dialog another handler opens) is spent by nothing, so `RewriteCore`
+  ends the prefix at the seed instead - otherwise it vanished from the code and the TODO alike.
 - **Attributes must all be written before the first child element.** `AxamlDocumentBuilder.Attribute`
   appends to raw text, so the first `OpenElement` closes the parent's start tag and any attribute
   written afterwards lands *outside* it - a document that does not parse. `EmitContextMenuIfPresent`

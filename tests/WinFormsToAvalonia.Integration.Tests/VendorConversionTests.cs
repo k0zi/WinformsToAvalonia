@@ -153,6 +153,44 @@ public class VendorConversionTests
     }
 
     /// <summary>
+    /// The normalizer's own contract, checked on the model rather than on the AXAML it ends up as:
+    /// a model it removes takes its edges with it, and every vendor control left is converted into
+    /// the WinForms control it is. A dangling edge is not a crash - ControlGraphBuilder places the
+    /// child and never finds the parent - which is why only this would see it.
+    /// </summary>
+    [Theory]
+    [InlineData("DevExpressApp", "MainForm")]
+    [InlineData("DevExpressApp", "DetailsForm")]
+    [InlineData("DevExpressApp", "ContactCard")]
+    [InlineData("TelerikApp", "MainForm")]
+    [InlineData("TelerikApp", "EditorForm")]
+    public void Normalizer_LeavesNoEdgeOnARemovedModel_AndNoVendorTypeBehind(string app, string className)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "SampleApps", app, className + ".Designer.cs");
+        var walk = new DesignerSyntaxWalker().Walk(File.ReadAllText(path), path, className, app, vendors: VendorCatalog.BuiltIn);
+        Assert.Contains(walk.Form.Controls.Values, c => c.VendorTypeName is not null);
+
+        var normalized = VendorDesignerNormalizer.Normalize(walk, VendorCatalog.BuiltIn, vendorBase: null);
+        var controls = normalized.Form.Controls;
+
+        foreach (var edge in normalized.Edges)
+        {
+            // A container's named region ("split.Panel1") belongs to the control before the dot.
+            var parent = edge.ParentFieldName.Split('.')[0];
+            Assert.True(
+                edge.ParentFieldName == ParentChildEdge.FormOwner || controls.ContainsKey(parent),
+                $"{edge.ParentFieldName} -> {edge.ChildFieldName}: the parent is gone\n{Describe(normalized)}");
+            Assert.True(
+                controls.ContainsKey(edge.ChildFieldName),
+                $"{edge.ParentFieldName} -> {edge.ChildFieldName}: the child is gone\n{Describe(normalized)}");
+        }
+
+        Assert.All(controls.Values, c => Assert.False(
+            c.ClrTypeName.StartsWith("DevExpress.", StringComparison.Ordinal) || c.ClrTypeName.StartsWith("Telerik.", StringComparison.Ordinal),
+            $"{c.FieldName} is still {c.ClrTypeName}"));
+    }
+
+    /// <summary>
     /// The guarantee a WinForms project rests on: with no vendor control in it, the walk is exactly
     /// what it was before vendors were understood - every fixture, property for property.
     /// </summary>

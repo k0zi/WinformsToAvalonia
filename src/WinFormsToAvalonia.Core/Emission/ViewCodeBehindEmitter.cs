@@ -66,52 +66,11 @@ public sealed class ViewCodeBehindEmitter
             Line("#nullable disable warnings");
         }
 
-        Using("System");
-        if (plan.FileDialogs.Count > 0 || plan.PromotedHelpers.Any(h => h.IsAsync))
-        {
-            Using("System.Threading.Tasks");
-        }
-
-        Using("Avalonia.Controls");
-        Using("Avalonia.Input");
-        Using("Avalonia.Interactivity");
-        if (plan.FileDialogs.Count > 0)
-        {
-            Using("Avalonia.Platform.Storage");
-        }
-
-        if (plan.Timers.Count > 0)
-        {
-            Using("Avalonia.Threading");
-        }
-
-        foreach (var namespaceName in ExtraEventArgsNamespaces(plan))
+        foreach (var namespaceName in Usings(plan, rootNamespace, ns, viewModelNamespace))
         {
             Using(namespaceName);
         }
 
-        // The non-visual components emitted as real fields, and the .NET args types their
-        // events carry.
-        foreach (var namespaceName in ComponentNamespaces(plan))
-        {
-            Using(namespaceName);
-        }
-
-        // Namespaces the translated handler statements need - the desktop lifetime behind
-        // Application.Exit(), or another Form's View for a navigation call. Only what this plan
-        // actually emitted, and never this View's own namespace, so no View gets a stray using.
-        foreach (var namespaceName in plan.RequiredUsings.Where(n => !string.Equals(n, ns, StringComparison.Ordinal)))
-        {
-            Using(namespaceName);
-        }
-
-        if (plan.RequiredFallbackKeys.Count > 0)
-        {
-            Using($"{rootNamespace}.Controls");
-        }
-
-        Using($"{rootNamespace}.Generated");
-        Using(viewModelNamespace);
         Line();
         Line($"namespace {ns};");
         Line();
@@ -138,14 +97,93 @@ public sealed class ViewCodeBehindEmitter
         Line($"public partial class {viewClassName} : {baseTypeName}");
         Line("{");
 
+        EmitFields(Line, plan, viewModelClassName, eagerComponents, lazyComponents);
+
+        EmitConstructor(Line, plan, viewClassName, viewModelClassName, eagerComponents, root);
+
+        EmitMembers(Line, plan, rawCodeBehind, root, lazyComponents);
+
+        Line("}");
+
+        if (windowsOnly.Count > 0)
+        {
+            Line();
+            Line("#pragma warning restore CA1416");
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>The field a handler reads to know the View has finished initializing.</summary>
+    private const string InitializationGuardFieldName = "w2aInitialized";
+
+    /// <summary>Every namespace the file needs, in the order it lists them; the caller drops repeats.</summary>
+    private static IEnumerable<string> Usings(FormMigrationPlan plan, string rootNamespace, string ns, string viewModelNamespace)
+    {
+        yield return "System";
+        if (plan.FileDialogs.Count > 0 || plan.PromotedHelpers.Any(h => h.IsAsync))
+        {
+            yield return "System.Threading.Tasks";
+        }
+
+        yield return "Avalonia.Controls";
+        yield return "Avalonia.Input";
+        yield return "Avalonia.Interactivity";
+        if (plan.FileDialogs.Count > 0)
+        {
+            yield return "Avalonia.Platform.Storage";
+        }
+
+        if (plan.Timers.Count > 0)
+        {
+            yield return "Avalonia.Threading";
+        }
+
+        foreach (var namespaceName in ExtraEventArgsNamespaces(plan))
+        {
+            yield return namespaceName;
+        }
+
+        // The non-visual components emitted as real fields, and the .NET args types their
+        // events carry.
+        foreach (var namespaceName in ComponentNamespaces(plan))
+        {
+            yield return namespaceName;
+        }
+
+        // Namespaces the translated handler statements need - the desktop lifetime behind
+        // Application.Exit(), or another Form's View for a navigation call. Only what this plan
+        // actually emitted, and never this View's own namespace, so no View gets a stray using.
+        foreach (var namespaceName in plan.RequiredUsings.Where(n => !string.Equals(n, ns, StringComparison.Ordinal)))
+        {
+            yield return namespaceName;
+        }
+
+        if (plan.RequiredFallbackKeys.Count > 0)
+        {
+            yield return $"{rootNamespace}.Controls";
+        }
+
+        yield return $"{rootNamespace}.Generated";
+        yield return viewModelNamespace;
+    }
+
+    /// <summary>The View's fields: timers, components, carried code-behind fields and the guards the plan needs.</summary>
+    private static void EmitFields(
+        Action<string> line,
+        FormMigrationPlan plan,
+        string viewModelClassName,
+        IReadOnlyList<ComponentFieldPlan> eagerComponents,
+        IReadOnlyList<ComponentFieldPlan> lazyComponents)
+    {
         foreach (var timer in plan.Timers)
         {
-            Line($"    private readonly DispatcherTimer {timer.FieldName};");
+            line($"    private readonly DispatcherTimer {timer.FieldName};");
         }
 
         foreach (var component in eagerComponents)
         {
-            Line($"    private readonly {component.ClrTypeName} {component.FieldName} = new();");
+            line($"    private readonly {component.ClrTypeName} {component.FieldName} = new();");
         }
 
         // A Windows-only component gets a *backing* field here and is built on first use below.
@@ -154,7 +192,7 @@ public sealed class ViewCodeBehindEmitter
         // rather than at the point the original code used it.
         foreach (var component in lazyComponents)
         {
-            Line($"    private {component.ClrTypeName}? _{component.FieldName};");
+            line($"    private {component.ClrTypeName}? _{component.FieldName};");
         }
 
         // The Form's own backing fields, carried over so the helpers that maintain them can be
@@ -165,7 +203,7 @@ public sealed class ViewCodeBehindEmitter
         // in fields their un-migrated handlers maintain.
         if (plan.PromotedFields.Count > 0)
         {
-            Line("#pragma warning disable CS0169, CS0414, CS0649 // used by handler code that is not migrated yet");
+            line("#pragma warning disable CS0169, CS0414, CS0649 // used by handler code that is not migrated yet");
         }
 
         foreach (var field in plan.PromotedFields)
@@ -174,19 +212,19 @@ public sealed class ViewCodeBehindEmitter
             var initializer = field.InitializerText is { } value ? $" = {value}"
                 : NeedsNullForgivingDefault(field) ? " = default!"
                 : "";
-            Line($"    private {modifiers}{field.TypeText} {field.Name}{initializer};");
+            line($"    private {modifiers}{field.TypeText} {field.Name}{initializer};");
         }
 
         if (plan.PromotedFields.Count > 0)
         {
-            Line("#pragma warning restore CS0169, CS0414, CS0649");
+            line("#pragma warning restore CS0169, CS0414, CS0649");
         }
 
         // Set by the close-confirmation rewrite before it closes the window itself, and read on
         // the way back in so the second pass does not ask again.
         if (plan.RequiresCloseGuard)
         {
-            Line($"    private bool {HandlerBodyRewriter.CloseGuardFieldName};");
+            line($"    private bool {HandlerBodyRewriter.CloseGuardFieldName};");
         }
 
         // Avalonia raises some events while the AXAML is still being populated - a TabControl
@@ -195,7 +233,7 @@ public sealed class ViewCodeBehindEmitter
         // early is an artifact of the conversion rather than something the original did.
         if (plan.RequiresInitializationGuard)
         {
-            Line($"    private bool {InitializationGuardFieldName};");
+            line($"    private bool {InitializationGuardFieldName};");
         }
 
         // A handler that populates a ViewModel collection has to name the ViewModel, and
@@ -203,19 +241,32 @@ public sealed class ViewCodeBehindEmitter
         // collection, so every other generated View stays exactly what it was.
         if (plan.RequiresViewModelField)
         {
-            Line($"    private readonly {viewModelClassName} {HandlerBodyRewriter.ViewModelFieldName} = new();");
+            line($"    private readonly {viewModelClassName} {HandlerBodyRewriter.ViewModelFieldName} = new();");
         }
 
         if (plan.Timers.Count > 0 || plan.Components.Count > 0 || plan.PromotedFields.Count > 0
             || plan.RequiresCloseGuard || plan.RequiresInitializationGuard || plan.RequiresViewModelField)
         {
-            Line();
+            line("");
         }
+    }
 
-        Line($"    public {viewClassName}()");
-        Line("    {");
-        Line("        InitializeComponent();");
-        Line(plan.RequiresViewModelField
+    /// <summary>
+    /// The constructor: InitializeComponent, the DataContext, every subscription the AXAML cannot
+    /// carry, then what translated of the original constructor.
+    /// </summary>
+    private static void EmitConstructor(
+        Action<string> line,
+        FormMigrationPlan plan,
+        string viewClassName,
+        string viewModelClassName,
+        IReadOnlyList<ComponentFieldPlan> eagerComponents,
+        ViewRootKind root)
+    {
+        line($"    public {viewClassName}()");
+        line("    {");
+        line("        InitializeComponent();");
+        line(plan.RequiresViewModelField
             ? $"        DataContext = {HandlerBodyRewriter.ViewModelFieldName};"
             : $"        DataContext = new {viewModelClassName}();");
 
@@ -226,26 +277,26 @@ public sealed class ViewCodeBehindEmitter
                 continue;
             }
 
-            Line();
+            line("");
             foreach (var initializer in component.Initializers)
             {
-                Line($"        {component.FieldName}.{initializer};");
+                line($"        {component.FieldName}.{initializer};");
             }
 
             foreach (var (eventName, handlerMethodName) in component.Subscriptions)
             {
-                Line($"        {component.FieldName}.{eventName} += {handlerMethodName};");
+                line($"        {component.FieldName}.{eventName} += {handlerMethodName};");
             }
         }
 
         foreach (var timer in plan.Timers)
         {
-            Line();
-            Line($"        {timer.FieldName} = new DispatcherTimer {{ Interval = TimeSpan.FromMilliseconds({timer.IntervalMilliseconds}) }};");
-            Line($"        {timer.FieldName}.Tick += {timer.TickHandlerMethodName};");
+            line("");
+            line($"        {timer.FieldName} = new DispatcherTimer {{ Interval = TimeSpan.FromMilliseconds({timer.IntervalMilliseconds}) }};");
+            line($"        {timer.FieldName}.Tick += {timer.TickHandlerMethodName};");
             if (timer.StartImmediately)
             {
-                Line($"        {timer.FieldName}.Start();");
+                line($"        {timer.FieldName}.Start();");
             }
         }
 
@@ -254,8 +305,8 @@ public sealed class ViewCodeBehindEmitter
         // resolved get one, and the planner has already suppressed the rest.
         foreach (var (fieldName, avaloniaEventName, handlerMethodName) in plan.TrayIconSubscriptions)
         {
-            Line();
-            Line($"        App.{NamingConventions.Capitalize(fieldName)}.{avaloniaEventName} += {handlerMethodName};");
+            line("");
+            line($"        App.{NamingConventions.Capitalize(fieldName)}.{avaloniaEventName} += {handlerMethodName};");
         }
 
         // WinForms' CheckOnClick: the item flips its own tick before raising Click. Avalonia's
@@ -263,33 +314,33 @@ public sealed class ViewCodeBehindEmitter
         // chained just below rather than wired in the AXAML, read the state after the click.
         foreach (var fieldName in plan.CheckOnClickToggles)
         {
-            Line();
-            Line($"        {fieldName}.Click += (_, _) => {fieldName}.IsChecked = !{fieldName}.IsChecked;");
+            line("");
+            line($"        {fieldName}.Click += (_, _) => {fieldName}.IsChecked = !{fieldName}.IsChecked;");
         }
 
         // Keyboard handlers in the tunnelling phase, so they run before the control acts on the key -
         // the WinForms order (FormMigrationPlan.TunnelEventSubscriptions).
         foreach (var (fieldName, routedEventName, handlerMethodName) in plan.TunnelEventSubscriptions)
         {
-            Line();
+            line("");
             var receiver = fieldName is null ? "" : $"{fieldName}.";
-            Line($"        {receiver}AddHandler({routedEventName}, {handlerMethodName}, RoutingStrategies.Tunnel);");
+            line($"        {receiver}AddHandler({routedEventName}, {handlerMethodName}, RoutingStrategies.Tunnel);");
         }
 
         // Events the AXAML cannot carry: a bundled template's own CLR event, and the loser of two
         // WinForms events that mapped onto one Avalonia event (only the attribute is exclusive).
         foreach (var (fieldName, avaloniaEventName, handlerMethodName) in plan.ConstructorEventSubscriptions)
         {
-            Line();
-            Line($"        {fieldName}.{avaloniaEventName} += {handlerMethodName};");
+            line("");
+            line($"        {fieldName}.{avaloniaEventName} += {handlerMethodName};");
         }
 
         // The View's own: a second handler on an event whose one attribute the first one took.
         foreach (var (avaloniaEventName, handlerMethodName) in plan.ChainedRootEventSubscriptions
                      .Where(e => root == ViewRootKind.Window || !WindowOnlyEventCatalog.IsWindowOnly(e.AvaloniaEventName)))
         {
-            Line();
-            Line($"        {avaloniaEventName} += {handlerMethodName};");
+            line("");
+            line($"        {avaloniaEventName} += {handlerMethodName};");
         }
 
         // What the BindingNavigator's own buttons did in WinForms. Subscribed here rather than
@@ -297,10 +348,10 @@ public sealed class ViewCodeBehindEmitter
         // behaviour belongs to the framework, and the clamping to the fallback control.
         foreach (var navigator in plan.BindingNavigators.Where(n => n.Buttons.Count > 0))
         {
-            Line();
+            line("");
             foreach (var button in navigator.Buttons)
             {
-                Line($"        {button.ButtonFieldName}.Click += (_, _) => "
+                line($"        {button.ButtonFieldName}.Click += (_, _) => "
                     + $"{navigator.ControlFieldName}.{button.MethodName}();");
             }
         }
@@ -309,46 +360,55 @@ public sealed class ViewCodeBehindEmitter
         // generated constructor sets up, which is where InitializeComponent() left it in WinForms.
         if (plan.ConstructorRewrite is { MigratedStatements.Count: > 0 } constructorRewrite)
         {
-            Line();
+            line("");
             foreach (var statement in constructorRewrite.MigratedStatements)
             {
-                Line(Indent(statement, "        "));
+                line(Indent(statement, "        "));
             }
         }
 
         if (plan.ConstructorExtraStatements.Count > 0)
         {
-            Line();
-            Line("        /* ORIGINAL WINFORMS CONSTRUCTOR STATEMENTS - TODO(Winforms2Avalonia): migrate.");
+            line("");
+            line("        /* ORIGINAL WINFORMS CONSTRUCTOR STATEMENTS - TODO(Winforms2Avalonia): migrate.");
             foreach (var statement in plan.ConstructorExtraStatements)
             {
-                Line($"           {EscapeForBlockComment(statement)}");
+                line($"           {EscapeForBlockComment(statement)}");
             }
 
-            Line("        */");
+            line("        */");
         }
 
         // Last, so everything the constructor does still counts as initialization.
         if (plan.RequiresInitializationGuard)
         {
-            Line();
-            Line($"        {InitializationGuardFieldName} = true;");
+            line("");
+            line($"        {InitializationGuardFieldName} = true;");
         }
 
-        Line("    }");
+        line("    }");
+    }
 
+    /// <summary>Everything after the constructor, in reading order: surface, handlers, helpers, preserved source.</summary>
+    private static void EmitMembers(
+        Action<string> line,
+        FormMigrationPlan plan,
+        RawCodeBehind? rawCodeBehind,
+        ViewRootKind root,
+        IReadOnlyList<ComponentFieldPlan> lazyComponents)
+    {
         foreach (var component in lazyComponents)
         {
-            Line();
-            EmitLazyComponent(Line, component);
+            line("");
+            EmitLazyComponent(line, component);
         }
 
         // The View's public surface. Before the handlers, because that is where a property
         // belongs - and because a handler in another View names these, not the other way round.
         foreach (var property in plan.PromotedProperties)
         {
-            Line();
-            EmitPromotedProperty(Line, property);
+            line("");
+            EmitPromotedProperty(line, property);
         }
 
         // A handler the wrapper Window forwards into is called from another class, so it cannot
@@ -363,54 +423,44 @@ public sealed class ViewCodeBehindEmitter
 
         foreach (var handler in plan.CodeBehindHandlers)
         {
-            Line();
-            EmitHandler(Line, handler, forwardedHandlers.Contains(handler.MethodName));
+            line("");
+            EmitHandler(line, handler, forwardedHandlers.Contains(handler.MethodName));
         }
 
         foreach (var dialog in plan.FileDialogs)
         {
-            Line();
-            EmitFileDialogMethod(Line, dialog, root);
+            line("");
+            EmitFileDialogMethod(line, dialog, root);
         }
 
         foreach (var helper in plan.PromotedHelpers)
         {
-            Line();
-            EmitPromotedHelper(Line, helper);
+            line("");
+            EmitPromotedHelper(line, helper);
         }
 
         if (plan.PreservedMembers.Count > 0)
         {
-            Line();
-            Line("    /* ORIGINAL WINFORMS MEMBERS - NOT COMPILED, PRESERVED FOR MANUAL MIGRATION");
+            line("");
+            line("    /* ORIGINAL WINFORMS MEMBERS - NOT COMPILED, PRESERVED FOR MANUAL MIGRATION");
             foreach (var member in plan.PreservedMembers)
             {
-                Line();
-                Line(Indent(EscapeForBlockComment(member.SourceText), "    "));
+                line("");
+                line(Indent(EscapeForBlockComment(member.SourceText), "    "));
             }
 
-            Line("    */");
+            line("    */");
         }
 
         if (rawCodeBehind is not null)
         {
-            Line();
-            Line("    /* ORIGINAL WINFORMS CODE-BEHIND - NOT COMPILED, PRESERVED FOR REFERENCE");
-            Line($"       Original file: {Path.GetFileName(rawCodeBehind.OriginalFilePath)}");
-            Line();
-            Line(EscapeForBlockComment(rawCodeBehind.FullText));
-            Line("    */");
+            line("");
+            line("    /* ORIGINAL WINFORMS CODE-BEHIND - NOT COMPILED, PRESERVED FOR REFERENCE");
+            line($"       Original file: {Path.GetFileName(rawCodeBehind.OriginalFilePath)}");
+            line("");
+            line(EscapeForBlockComment(rawCodeBehind.FullText));
+            line("    */");
         }
-
-        Line("}");
-
-        if (windowsOnly.Count > 0)
-        {
-            Line();
-            Line("#pragma warning restore CA1416");
-        }
-
-        return sb.ToString();
     }
 
     /// <summary>
@@ -427,9 +477,6 @@ public sealed class ViewCodeBehindEmitter
     /// AvaloniaProjectScaffolder.BuildMigrationTodo, including the switch that restores
     /// throwing.
     /// </remarks>
-    /// <summary>The field a handler reads to know the View has finished initializing.</summary>
-    private const string InitializationGuardFieldName = "w2aInitialized";
-
     private static void EmitHandler(Action<string> line, CodeBehindHandlerPlan handler, bool forwarded = false)
     {
         var rewrite = handler.Rewrite;

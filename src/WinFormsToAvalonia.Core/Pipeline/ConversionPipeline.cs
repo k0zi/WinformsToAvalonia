@@ -46,12 +46,19 @@ public sealed class ConversionPipeline
     /// What the rest of the solution contributes, when this project is one of several being
     /// converted together. Null - the default - is the ordinary single-project run.
     /// </param>
-    public ConversionRunResult Run(ConversionOptions options, SolutionConversionContext? solutionContext = null)
+    /// <param name="cancellationToken">
+    /// Checked between artifacts and inside a NuGet download, and never once writing has begun: a
+    /// half-written output without its manifest would make the next run treat every file as edited.
+    /// </param>
+    public ConversionRunResult Run(
+        ConversionOptions options, SolutionConversionContext? solutionContext = null, CancellationToken cancellationToken = default)
     {
         var stopwatch = Stopwatch.StartNew();
         var projectName = NamingConventions.DeriveProjectName(options.OutputDirectory);
         var viewModelEmitter = new ViewModelEmitter();
         var codeBehindEmitter = new ViewCodeBehindEmitter();
+        // Every source file read and parsed once, whichever stage asks first.
+        var sources = new SourceCache();
 
         _log.Stage($"Loading {Path.GetFileName(options.SourceProjectPath)}");
         var project = _projectLoader.Load(options.SourceProjectPath);
@@ -74,7 +81,7 @@ public sealed class ConversionPipeline
         _log.Stage("Discovering Forms, UserControls and Components");
         // DevExpress and Telerik, minus anything the user mapped themselves - their entry wins.
         var vendors = VendorCatalog.BuiltIn.Without(userMappings.Keys);
-        var allPairings = _designerFileLocator.Locate(project, vendors.ExternalBaseTypes(userMappings));
+        var allPairings = _designerFileLocator.Locate(project, vendors.ExternalBaseTypes(userMappings), sources);
         LogDiscovery(project.ProjectDirectory, allPairings);
 
         if (!allPairings.Any(p => p.Kind is WinFormsArtifactKind.Form or WinFormsArtifactKind.UserControl or WinFormsArtifactKind.Component))
@@ -106,30 +113,15 @@ public sealed class ConversionPipeline
                 .Where(p => p.Kind is not WinFormsArtifactKind.Other || p.DesignerFilePath is not null)
                 .Select(p => p.FullyQualifiedName)
                 .ToHashSet(StringComparer.Ordinal),
-            NuGetPackageStore.Default(allowDownload: !options.Offline, _log));
-        _log.Detail(
-            $"{semantics.CarriedFiles.Count} UI-neutral source file(s) carried over, "
-            + $"{semantics.CarriedPackages.Count} NuGet package(s) carried, {semantics.NotCarriedPackages.Count} left behind");
-        foreach (var carried in semantics.CarriedFiles)
-        {
-            _log.Trace($"Carried over: {carried.RelativePath}");
-        }
-
-        foreach (var package in semantics.CarriedPackages)
-        {
-            _log.Trace($"Carried package: {package.Id} {package.Version}");
-        }
-
-        foreach (var package in semantics.NotCarriedPackages)
-        {
-            _log.Trace($"Left behind: {package.Id} {package.Version} - {package.Reason}");
-        }
+            NuGetPackageStore.Default(allowDownload: !options.Offline, _log, cancellationToken),
+            sources);
+        LogSemantics(semantics);
 
         // The main window is the Form `Application.Run` starts, not whichever Form discovery
         // happened to list first. Decided once, here, because two places act on it: the
         // --with-web split below and the App.axaml.cs the scaffolder writes.
         var startup = _startupFormLocator.Locate(
-            project, pairings.Where(p => p.Kind == WinFormsArtifactKind.Form).ToList());
+            project, pairings.Where(p => p.Kind == WinFormsArtifactKind.Form).ToList(), sources);
         // A class library has no Application.Run to find - saying so would be noise.
         if (startup.Warning is { } startupWarning && !project.IsLibrary)
         {
@@ -148,7 +140,7 @@ public sealed class ConversionPipeline
         // A Component this project defines is plain .NET when it names nothing that would not
         // survive - so its source comes across and it gets a real field, instead of the whole
         // artifact kind being dropped with guidance.
-        var carriedComponents = CarryOverProjectComponents(allPairings, projectName, allWarnings);
+        var carriedComponents = CarryOverProjectComponents(allPairings, projectName, allWarnings, sources);
         var carriedComponentNamespaces = carriedComponents.ToDictionary(
             c => c.ClassName, c => c.TargetNamespace, StringComparer.Ordinal);
         var carriedComponentEvents = carriedComponents
@@ -218,39 +210,20 @@ public sealed class ConversionPipeline
         var allUsedFallbackKeys = new HashSet<string>(StringComparer.Ordinal);
         var allRequiredNuGetPackages = new HashSet<string>(StringComparer.Ordinal);
 
-        // A group with a .Designer.cs that still didn't classify is a designer artifact this run
-        // is about to skip - almost always a Form deriving from a base class that lives in a
-        // referenced assembly, which syntax alone cannot follow. Say so rather than drop it.
         // The project's own subclasses of WinForms controls (`MyButton : Button`). A custom control
         // with a designer half of its own is one of these too - not a Form whose base is missing.
         var customControls = CustomControlBaseTypes(allPairings, vendors, userMappings);
 
-        foreach (var skipped in allPairings.Where(p => p.UnresolvedBaseTypes.Count > 0 && !customControls.ContainsKey(p.ClassName)))
-        {
-            allWarnings.Add(
-                $"'{skipped.FullyQualifiedName}' has a designer file but derives from " +
-                $"{string.Join("/", skipped.UnresolvedBaseTypes)}, which could not be traced to a WinForms " +
-                "base type inside this project - it was not converted. If that base type is a Form or " +
-                "UserControl from a referenced assembly, convert its project too - or, for a vendor's base class, " +
-                $"say what it is in a --mappings file: {{ \"controls\": {{ \"{skipped.UnresolvedBaseTypes[0]}\": {{ \"as\": \"Form\" }} }} }}.");
-        }
+        allWarnings.AddRange(UnresolvedBaseTypeWarnings(allPairings, customControls));
+
         var notifyIcons = new List<NotifyIconInfo>();
         var assetsToCopy = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         foreach (var (assetPath, content) in projectResourceClass.Assets)
         {
             assetsToCopy[assetPath] = content;
         }
-        var convertedElsewhereCount = 0;
-        var convertedElsewhereNotes = new List<string>();
-        var codeBehindNotes = new List<string>();
-        var directCount = 0;
-        var fallbackCount = 0;
-        var unsupportedCount = 0;
-        var allMigratedStatements = 0;
-        // The first statement each unfinished handler stopped at, bucketed - see MigrationBlockerClassifier.
-        var migrationBlockers = new List<string>();
+        var tally = new ConversionTally();
         var mappableTypeNames = mappingRegistry.Mappers.Keys.ToHashSet(StringComparer.Ordinal);
-        var allHandlerStatements = 0;
 
         // Every artifact parsed before any of them is planned. A handler that says
         // `dialog.EnteredText` names a property of a View that may not be planned yet, so - like
@@ -259,8 +232,9 @@ public sealed class ConversionPipeline
         var parsedArtifacts = pairings
             .Select(p =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 _log.Trace($"Walking InitializeComponent of {p.ClassName}");
-                var parsed = ParseArtifact(project.ProjectDirectory, p, allPairings, customControls, userMappings, vendors);
+                var parsed = ParseArtifact(project.ProjectDirectory, p, allPairings, customControls, userMappings, vendors, sources);
                 _log.Detail(
                     $"{p.ClassName}: {parsed.FormModel.Controls.Count} control(s), {parsed.FormModel.Components.Count} "
                     + $"component(s), {parsed.CodeBehind.HandlerMethods.Count} event handler(s)");
@@ -272,7 +246,7 @@ public sealed class ConversionPipeline
         // the ViewModel collection a BindingSource becomes needs its element type while the Form
         // is being *planned*. Only the file writing waits (see below) - hoisting that too would
         // reorder MIGRATION.md's warnings for every project that carries no model type at all.
-        var modelTypes = CarryOverModelTypes(pairings, projectName, semantics);
+        var modelTypes = CarryOverModelTypes(pairings, projectName, semantics, sources);
         var synthesizedModelTypes = new Dictionary<string, string>(StringComparer.Ordinal);
 
         // By the full name: two Forms may share a simple name in different namespaces (one sample
@@ -302,6 +276,7 @@ public sealed class ConversionPipeline
 
         foreach (var (pairing, relativeFolder, formModel, codeBehindModel, resx, walkWarnings) in parsedArtifacts)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             _log.Stage($"Converting {pairing.ClassName} ({pairing.Kind})");
 
             // What parsing looked at carries nothing into the output; from here on a lookup means
@@ -317,36 +292,9 @@ public sealed class ConversionPipeline
             ResolveProjectResources(formModel, projectResources, projectResourceClass, allWarnings);
             ResolveProjectSettings(formModel, projectSettings, allWarnings);
 
-            foreach (var component in formModel.Components)
-            {
-                var mappedComponent = mappingRegistry.Map(component);
-                switch (mappedComponent.Status)
-                {
-                    case MappingStatus.Fallback:
-                        fallbackCount++;
-                        allWarnings.AddRange(mappedComponent.Warnings);
-                        break;
-                    // "No element" covers two unrelated pieces of news. A Timer, a ToolTip, a
-                    // NotifyIcon and the dialogs are converted - just not as elements - and
-                    // saying so in the same red count as a type nothing handles is what made a
-                    // working conversion look like dozens of failures.
-                    case MappingStatus.Unsupported
-                        when mappedComponent.Disposition == UnsupportedDisposition.FeatureElsewhere:
-                        convertedElsewhereCount++;
-                        convertedElsewhereNotes.AddRange(mappedComponent.Warnings);
-                        break;
-                    case MappingStatus.Unsupported:
-                        unsupportedCount++;
-                        allWarnings.AddRange(mappedComponent.Warnings);
-                        break;
-                }
-
-                if (component.ClrTypeName == "NotifyIcon")
-                {
-                    notifyIcons.Add(BuildNotifyIconInfo(
-                        component, formModel, project.ProjectDirectory, assetsToCopy, allWarnings));
-                }
-            }
+            TallyComponents(formModel, mappingRegistry, tally, allWarnings,
+                component => notifyIcons.Add(BuildNotifyIconInfo(
+                    component, formModel, project.ProjectDirectory, assetsToCopy, allWarnings)));
 
             var viewClassName = NamingConventions.DeriveViewName(pairing.ClassName);
             var viewModelClassName = NamingConventions.DeriveViewModelName(pairing.ClassName);
@@ -368,7 +316,7 @@ public sealed class ConversionPipeline
                 modelTypes.Context,
                 semantics.ForClass(pairing.FullyQualifiedName));
             allWarnings.AddRange(migrationPlan.Warnings);
-            codeBehindNotes.AddRange(migrationPlan.CodeBehindNotes);
+            tally.CodeBehindNotes.AddRange(migrationPlan.CodeBehindNotes);
             LogPlan(pairing.ClassName, migrationPlan);
 
             // Synthesized rather than lifted, so it comes from the plan rather than from the
@@ -388,9 +336,9 @@ public sealed class ConversionPipeline
             // same double-allowlist path a mapper's RequiredNuGetPackage takes.
             allRequiredNuGetPackages.UnionWith(migrationPlan.RequiredNuGetPackages);
             var (migratedStatements, totalStatements) = migrationPlan.StatementMigration;
-            allMigratedStatements += migratedStatements;
-            allHandlerStatements += totalStatements;
-            migrationBlockers.AddRange(migrationPlan.HandlerRemainders
+            tally.MigratedStatements += migratedStatements;
+            tally.HandlerStatements += totalStatements;
+            tally.MigrationBlockers.AddRange(migrationPlan.HandlerRemainders
                 .Select(remainder => MigrationBlockerClassifier.Classify(remainder, formModel.Controls, mappableTypeNames))
                 .OfType<string>());
 
@@ -400,11 +348,11 @@ public sealed class ConversionPipeline
             allUsedFallbackKeys.UnionWith(axamlResult.UsedFallbackKeys);
             allRequiredNuGetPackages.UnionWith(axamlResult.RequiredNuGetPackages);
             allWarnings.AddRange(axamlResult.Warnings);
-                directCount += axamlResult.DirectControlCount;
-            fallbackCount += axamlResult.FallbackControlCount;
-            unsupportedCount += axamlResult.UnsupportedControlCount;
-            convertedElsewhereCount += axamlResult.ConvertedElsewhereCount;
-            convertedElsewhereNotes.AddRange(axamlResult.ConvertedElsewhereNotes);
+            tally.Direct += axamlResult.DirectControlCount;
+            tally.Fallback += axamlResult.FallbackControlCount;
+            tally.Unsupported += axamlResult.UnsupportedControlCount;
+            tally.ConvertedElsewhere += axamlResult.ConvertedElsewhereCount;
+            tally.ConvertedElsewhereNotes.AddRange(axamlResult.ConvertedElsewhereNotes);
             _log.Detail(
                 $"{viewClassName}.axaml: {axamlResult.DirectControlCount} direct, {axamlResult.FallbackControlCount} via fallback "
                 + $"control, {axamlResult.UnsupportedControlCount} without an element, {axamlResult.ConvertedElsewhereCount} "
@@ -419,7 +367,7 @@ public sealed class ConversionPipeline
             }
 
             var viewModel = viewModelEmitter.EmitViewModel(migrationPlan, projectName, relativeFolder, viewModelClassName);
-            var rawCodeBehind = options.SkipCodeBehindComments ? null : _codeBehindExtractor.Extract(pairing.PrimaryFilePath);
+            var rawCodeBehind = options.SkipCodeBehindComments ? null : _codeBehindExtractor.Extract(pairing.PrimaryFilePath, sources);
             var viewCodeBehind = codeBehindEmitter.EmitViewCodeBehind(
                 projectName, relativeFolder, viewClassName, viewModelClassName, migrationPlan, rawCodeBehind,
                 pairing.Kind, rootKind);
@@ -487,6 +435,170 @@ public sealed class ConversionPipeline
             carriedPackages: semantics.CarriedPackages);
         _fallbackControlResolver.CopyResolvedTemplates(vfs, projectName, allUsedFallbackKeys);
 
+        AddCarriedSource(vfs, carriedComponents, semantics, modelTypes, synthesizedModelTypes, allRequiredNuGetPackages, allWarnings);
+        AddProjectResources(vfs, project, assetsToCopy, projectResourceClass, projectSettingsClass, allWarnings);
+
+        // Before the checklist, so what a browser head cannot do is in the same list as everything
+        // else this conversion left to a human.
+        if (withWeb)
+        {
+            allWarnings.AddRange(WebHeadWarnings(allRequiredNuGetPackages, notifyIcons, splitMainFormClassName));
+        }
+
+        // The map to the work this conversion deliberately left for a human. Written through the
+        // VFS like everything else, so --dry-run and the preserve-existing re-run behave on it.
+        vfs.AddText("MIGRATION.md", new MigrationChecklistEmitter().Emit(
+            projectName, options.SourceProjectPath, tally.MigratedStatements, tally.HandlerStatements,
+            allWarnings, migrationSummaries, tally.ConvertedElsewhereNotes, tally.CodeBehindNotes));
+
+        // Last, so every stage above - and the fallback templates, components, assets and
+        // MIGRATION.md added since the scaffold - keeps writing single-project relative paths.
+        if (withWeb)
+        {
+            _log.Stage("Splitting into a shared library, a desktop and a browser head");
+            vfs = _scaffolder.SplitIntoHeads(
+                vfs, projectName, allRequiredNuGetPackages, solutionContext?.ProjectReferences ?? [], semantics.CarriedPackages);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var writeResult = WriteOutput(vfs, options, allWarnings);
+        var preservedFiles = writeResult?.Preserved.ToList() ?? [];
+
+        stopwatch.Stop();
+        _log.Detail(
+            $"Done in {stopwatch.Elapsed.TotalSeconds:0.00}s: {tally.MigratedStatements}/{tally.HandlerStatements} handler "
+            + $"statement(s) migrated, {allWarnings.Count} warning(s)");
+
+        var report = new ConversionReport(
+            project.IsLegacyStyle,
+            project.TargetFrameworks,
+            convertedForms.Count(f => f.Kind == WinFormsArtifactKind.Form),
+            convertedForms.Count(f => f.Kind == WinFormsArtifactKind.UserControl),
+            tally.Direct,
+            tally.Fallback,
+            tally.Unsupported,
+            allUsedFallbackKeys.OrderBy(k => k, StringComparer.Ordinal).ToList(),
+            allRequiredNuGetPackages.OrderBy(p => p, StringComparer.Ordinal).ToList(),
+            allWarnings,
+            stopwatch.Elapsed,
+            preservedFiles,
+            tally.MigratedStatements,
+            tally.HandlerStatements,
+            tally.ConvertedElsewhere,
+            tally.ConvertedElsewhereNotes,
+            tally.CodeBehindNotes,
+            writeResult?.Pruned,
+            writeResult?.Orphaned,
+            MigrationBlockerClassifier.Histogram(tally.MigrationBlockers));
+
+        return new ConversionRunResult(vfs, report);
+    }
+
+    /// <summary>What a run counts as it goes - every number and list the report and MIGRATION.md are built from.</summary>
+    private sealed class ConversionTally
+    {
+        public int Direct { get; set; }
+        public int Fallback { get; set; }
+        public int Unsupported { get; set; }
+        public int ConvertedElsewhere { get; set; }
+        public List<string> ConvertedElsewhereNotes { get; } = [];
+        public List<string> CodeBehindNotes { get; } = [];
+        public int MigratedStatements { get; set; }
+        public int HandlerStatements { get; set; }
+
+        /// <summary>The first statement each unfinished handler stopped at, bucketed - see MigrationBlockerClassifier.</summary>
+        public List<string> MigrationBlockers { get; } = [];
+    }
+
+    private void LogSemantics(SemanticProjectContext semantics)
+    {
+        _log.Detail(
+            $"{semantics.CarriedFiles.Count} UI-neutral source file(s) carried over, "
+            + $"{semantics.CarriedPackages.Count} NuGet package(s) carried, {semantics.NotCarriedPackages.Count} left behind");
+        foreach (var carried in semantics.CarriedFiles)
+        {
+            _log.Trace($"Carried over: {carried.RelativePath}");
+        }
+
+        foreach (var package in semantics.CarriedPackages)
+        {
+            _log.Trace($"Carried package: {package.Id} {package.Version}");
+        }
+
+        foreach (var package in semantics.NotCarriedPackages)
+        {
+            _log.Trace($"Left behind: {package.Id} {package.Version} - {package.Reason}");
+        }
+    }
+
+    /// <summary>
+    /// A group with a .Designer.cs that still didn't classify is a designer artifact this run is
+    /// about to skip - almost always a Form deriving from a base class in a referenced assembly,
+    /// which syntax alone cannot follow. Said, rather than dropped.
+    /// </summary>
+    private static IEnumerable<string> UnresolvedBaseTypeWarnings(
+        IReadOnlyList<DesignerFilePairing> allPairings, IReadOnlyDictionary<string, string> customControls) =>
+        allPairings
+            .Where(p => p.UnresolvedBaseTypes.Count > 0 && !customControls.ContainsKey(p.ClassName))
+            .Select(skipped =>
+                $"'{skipped.FullyQualifiedName}' has a designer file but derives from " +
+                $"{string.Join("/", skipped.UnresolvedBaseTypes)}, which could not be traced to a WinForms " +
+                "base type inside this project - it was not converted. If that base type is a Form or " +
+                "UserControl from a referenced assembly, convert its project too - or, for a vendor's base class, " +
+                $"say what it is in a --mappings file: {{ \"controls\": {{ \"{skipped.UnresolvedBaseTypes[0]}\": {{ \"as\": \"Form\" }} }} }}.");
+
+    /// <summary>Counts each non-visual component of the Form into the run's tally.</summary>
+    private static void TallyComponents(
+        FormModel formModel,
+        ControlMappingRegistry mappingRegistry,
+        ConversionTally tally,
+        List<string> allWarnings,
+        Action<ControlModel> onNotifyIcon)
+    {
+        foreach (var component in formModel.Components)
+        {
+            var mappedComponent = mappingRegistry.Map(component);
+            switch (mappedComponent.Status)
+            {
+                case MappingStatus.Fallback:
+                    tally.Fallback++;
+                    allWarnings.AddRange(mappedComponent.Warnings);
+                    break;
+                // "No element" covers two unrelated pieces of news. A Timer, a ToolTip, a
+                // NotifyIcon and the dialogs are converted - just not as elements - and
+                // saying so in the same red count as a type nothing handles is what made a
+                // working conversion look like dozens of failures.
+                case MappingStatus.Unsupported
+                    when mappedComponent.Disposition == UnsupportedDisposition.FeatureElsewhere:
+                    tally.ConvertedElsewhere++;
+                    tally.ConvertedElsewhereNotes.AddRange(mappedComponent.Warnings);
+                    break;
+                case MappingStatus.Unsupported:
+                    tally.Unsupported++;
+                    allWarnings.AddRange(mappedComponent.Warnings);
+                    break;
+            }
+
+            if (component.ClrTypeName == "NotifyIcon")
+            {
+                onNotifyIcon(component);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The source that comes across rather than being generated: the project's own components,
+    /// its UI-neutral files and the model types lifted out of its Forms.
+    /// </summary>
+    private static void AddCarriedSource(
+        VirtualFileSystem vfs,
+        IReadOnlyList<CarriedOverComponent> carriedComponents,
+        SemanticProjectContext semantics,
+        CarriedModelTypes modelTypes,
+        Dictionary<string, string> synthesizedModelTypes,
+        HashSet<string> allRequiredNuGetPackages,
+        List<string> allWarnings)
+    {
         foreach (var (relativePath, text) in carriedComponents.SelectMany(c => c.Files))
         {
             vfs.AddText(relativePath, text);
@@ -524,7 +636,17 @@ public sealed class ConversionPipeline
         {
             vfs.AddText(relativePath, text);
         }
+    }
 
+    /// <summary>Copied assets, and the generated Properties/Resources.cs and Settings.cs.</summary>
+    private static void AddProjectResources(
+        VirtualFileSystem vfs,
+        WinFormsProjectModel project,
+        Dictionary<string, byte[]> assetsToCopy,
+        ProjectResourceClass projectResourceClass,
+        ProjectSettingsClass projectSettingsClass,
+        List<string> allWarnings)
+    {
         foreach (var (assetPath, content) in assetsToCopy)
         {
             vfs.AddBinary(assetPath, content);
@@ -544,9 +666,50 @@ public sealed class ConversionPipeline
 
         allWarnings.AddRange(projectSettingsClass.Warnings);
 
-        // Properties/Resources.hu.resx and friends. The carried class inlines the neutral strings,
-        // so a translated build would show only those - said once, with the cultures by name.
-        var satelliteCultures = project.ResourceFiles
+        if (projectResourceClass.File is not null && SatelliteResourcesWarning(project) is { } satelliteWarning)
+        {
+            allWarnings.Add(satelliteWarning);
+        }
+    }
+
+    /// <summary>
+    /// The one place this run's bytes reach the disk - nothing at all under <c>--dry-run</c>. A file
+    /// that could not be written becomes a warning rather than ending the run.
+    /// </summary>
+    private WriteToDiskResult? WriteOutput(VirtualFileSystem vfs, ConversionOptions options, List<string> warnings)
+    {
+        if (options.DryRun)
+        {
+            _log.Detail($"Dry run: {vfs.RelativePaths.Count()} file(s) generated, none written");
+            foreach (var path in vfs.RelativePaths)
+            {
+                _log.Trace($"Would write: {path}");
+            }
+
+            return null;
+        }
+
+        _log.Stage($"Writing {vfs.RelativePaths.Count()} file(s) to {options.OutputDirectory}");
+        var result = vfs.WriteToDisk(
+            options.OutputDirectory,
+            options.OverwriteAll ? ExistingFileStrategy.Overwrite : ExistingFileStrategy.PreserveExisting,
+            options.Prune);
+        LogWrite(result);
+        foreach (var (path, reason) in result.Failed)
+        {
+            warnings.Add($"'{path}' could not be written ({reason}) - close whatever holds it open and run again.");
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Properties/Resources.hu.resx and friends. The carried class inlines the neutral strings, so a
+    /// translated build would show only those - said once, with the cultures by name.
+    /// </summary>
+    private static string? SatelliteResourcesWarning(WinFormsProjectModel project)
+    {
+        var cultures = project.ResourceFiles
             .Where(f => string.Equals(Path.GetFileName(Path.GetDirectoryName(f)), "Properties", StringComparison.OrdinalIgnoreCase)
                 && Path.GetFileName(f) is var name
                 && name.StartsWith("Resources.", StringComparison.OrdinalIgnoreCase)
@@ -554,89 +717,12 @@ public sealed class ConversionPipeline
             .Select(f => Path.GetFileName(f).Split('.')[1])
             .Order(StringComparer.Ordinal)
             .ToList();
-        if (projectResourceClass.File is not null && satelliteCultures.Count > 0)
-        {
-            allWarnings.Add(
-                $"Properties/Resources.resx has translations ({string.Join(", ", satelliteCultures)}) that the generated "
+
+        return cultures.Count == 0
+            ? null
+            : $"Properties/Resources.resx has translations ({string.Join(", ", cultures)}) that the generated "
                 + "Properties.Resources class does not carry - it holds the neutral strings only. Move them into Avalonia "
-                + "resource dictionaries or a ResourceManager if the app must stay localized.");
-        }
-
-        // Before the checklist, so what a browser head cannot do is in the same list as everything
-        // else this conversion left to a human.
-        if (withWeb)
-        {
-            allWarnings.AddRange(WebHeadWarnings(allRequiredNuGetPackages, notifyIcons, splitMainFormClassName));
-        }
-
-        // The map to the work this conversion deliberately left for a human. Written through the
-        // VFS like everything else, so --dry-run and the preserve-existing re-run behave on it.
-        vfs.AddText("MIGRATION.md", new MigrationChecklistEmitter().Emit(
-            projectName, options.SourceProjectPath, allMigratedStatements, allHandlerStatements,
-            allWarnings, migrationSummaries, convertedElsewhereNotes, codeBehindNotes));
-
-        // Last, so every stage above - and the fallback templates, components, assets and
-        // MIGRATION.md added since the scaffold - keeps writing single-project relative paths.
-        if (withWeb)
-        {
-            _log.Stage("Splitting into a shared library, a desktop and a browser head");
-            vfs = _scaffolder.SplitIntoHeads(
-                vfs, projectName, allRequiredNuGetPackages, solutionContext?.ProjectReferences ?? [], semantics.CarriedPackages);
-        }
-
-        var preservedFiles = new List<string>();
-        WriteToDiskResult? writeResult = null;
-        if (!options.DryRun)
-        {
-            _log.Stage($"Writing {vfs.RelativePaths.Count()} file(s) to {options.OutputDirectory}");
-            writeResult = vfs.WriteToDisk(
-                options.OutputDirectory,
-                options.OverwriteAll ? ExistingFileStrategy.Overwrite : ExistingFileStrategy.PreserveExisting,
-                options.Prune);
-            preservedFiles.AddRange(writeResult.Preserved);
-            LogWrite(writeResult);
-            foreach (var (path, reason) in writeResult.Failed)
-            {
-                allWarnings.Add($"'{path}' could not be written ({reason}) - close whatever holds it open and run again.");
-            }
-        }
-        else
-        {
-            _log.Detail($"Dry run: {vfs.RelativePaths.Count()} file(s) generated, none written");
-            foreach (var path in vfs.RelativePaths)
-            {
-                _log.Trace($"Would write: {path}");
-            }
-        }
-
-        stopwatch.Stop();
-        _log.Detail(
-            $"Done in {stopwatch.Elapsed.TotalSeconds:0.00}s: {allMigratedStatements}/{allHandlerStatements} handler "
-            + $"statement(s) migrated, {allWarnings.Count} warning(s)");
-
-        var report = new ConversionReport(
-            project.IsLegacyStyle,
-            project.TargetFrameworks,
-            convertedForms.Count(f => f.Kind == WinFormsArtifactKind.Form),
-            convertedForms.Count(f => f.Kind == WinFormsArtifactKind.UserControl),
-            directCount,
-            fallbackCount,
-            unsupportedCount,
-            allUsedFallbackKeys.OrderBy(k => k, StringComparer.Ordinal).ToList(),
-            allRequiredNuGetPackages.OrderBy(p => p, StringComparer.Ordinal).ToList(),
-            allWarnings,
-            stopwatch.Elapsed,
-            preservedFiles,
-            allMigratedStatements,
-            allHandlerStatements,
-            convertedElsewhereCount,
-            convertedElsewhereNotes,
-            codeBehindNotes,
-            writeResult?.Pruned,
-            writeResult?.Orphaned,
-            MigrationBlockerClassifier.Histogram(migrationBlockers));
-
-        return new ConversionRunResult(vfs, report);
+                + "resource dictionaries or a ResourceManager if the app must stay localized.";
     }
 
     private void LogDiscovery(string projectDirectory, IReadOnlyList<DesignerFilePairing> allPairings)
@@ -1176,7 +1262,7 @@ public sealed class ConversionPipeline
     /// component: anything mentioning something that does not survive is refused and reported.
     /// </remarks>
     private static CarriedModelTypes CarryOverModelTypes(
-        IReadOnlyList<DesignerFilePairing> pairings, string projectName, SemanticProjectContext semantics)
+        IReadOnlyList<DesignerFilePairing> pairings, string projectName, SemanticProjectContext semantics, SourceCache sources)
     {
         var warnings = new List<string>();
         var byTypeName = new Dictionary<string, ModelTypeInfo>(StringComparer.Ordinal);
@@ -1187,7 +1273,7 @@ public sealed class ConversionPipeline
 
         foreach (var pairing in pairings.Where(p => p.PrimaryFilePath is not null && File.Exists(p.PrimaryFilePath)))
         {
-            var root = CSharpSyntaxTree.ParseText(SourceFileReader.ReadAllText(pairing.PrimaryFilePath!)).GetRoot();
+            var root = sources.Tree(pairing.PrimaryFilePath!).GetRoot();
 
             var owner = root.DescendantNodes()
                 .OfType<ClassDeclarationSyntax>()
@@ -1257,7 +1343,7 @@ public sealed class ConversionPipeline
         IReadOnlyList<string> Warnings);
 
     private static List<CarriedOverComponent> CarryOverProjectComponents(
-        IReadOnlyList<DesignerFilePairing> allPairings, string projectName, List<string> warnings)
+        IReadOnlyList<DesignerFilePairing> allPairings, string projectName, List<string> warnings, SourceCache sources)
     {
         var winFormsTypeNames = new ControlMappingRegistry().Mappers.Keys.ToHashSet(StringComparer.Ordinal);
         var carried = new List<CarriedOverComponent>();
@@ -1272,7 +1358,7 @@ public sealed class ConversionPipeline
                 .ToHashSet(StringComparer.Ordinal);
 
             if (ComponentSourceAnalyzer.TryCarryOver(
-                    pairing, $"{projectName}.Components", winFormsTypeNames, otherClassNames, out var component, out var reason))
+                    pairing, $"{projectName}.Components", winFormsTypeNames, otherClassNames, out var component, out var reason, sources))
             {
                 carried.Add(component);
             }
@@ -1352,23 +1438,46 @@ public sealed class ConversionPipeline
         IReadOnlyList<DesignerFilePairing> allPairings,
         IReadOnlyDictionary<string, string> customControls,
         IReadOnlyDictionary<string, UserMapping> userMappings,
-        VendorCatalog vendors)
+        VendorCatalog vendors,
+        SourceCache sources)
     {
         // Visual inheritance: every base Form of this project's own whose designer has to run
         // first, root first - each walk continues from the one before, as InitializeComponent
         // runs at construction. Avalonia XAML has no inheritance to map this onto, so the View is
         // flattened; without this the derived View silently lost every inherited control.
         var bases = InheritanceChain(pairing, allPairings);
+
+        // `@event` and friends: a name no generated file can carry. Every file of this artifact,
+        // its bases included, is read through the same renaming, so they keep agreeing.
+        var keywordNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in bases.Append(pairing).SelectMany(p => new[] { p.DesignerFilePath, p.PrimaryFilePath }))
+        {
+            if (file is not null && File.Exists(file))
+            {
+                if (sources.Text(file).Contains('@', StringComparison.Ordinal))
+                {
+                    KeywordIdentifierRenamer.CollectDeclared(sources.Tree(file), keywordNames);
+                }
+            }
+        }
+
+        string ReadSource(string path) => KeywordIdentifierRenamer.Rename(sources.Text(path), keywordNames);
+
+        CodeBehindModel AnalyzeCodeBehind(string? path, FormModel model, string? className = null) =>
+            path is not null && File.Exists(path)
+                ? _codeBehindAnalyzer.Analyze(ReadSource(path), path, model, className)
+                : _codeBehindAnalyzer.Analyze(path, model, className);
+
         DesignerWalkResult? inherited = null;
         foreach (var basePairing in bases)
         {
             inherited = _designerSyntaxWalker.Walk(
-                SourceFileReader.ReadAllText(basePairing.DesignerFilePath!), basePairing.DesignerFilePath!,
+                ReadSource(basePairing.DesignerFilePath!), basePairing.DesignerFilePath!,
                 basePairing.ClassName, basePairing.Namespace, _resxReader.Read(basePairing.ResxFilePath), inherited,
                 vendors, VendorBaseOf(basePairing, allPairings, vendors) is not null);
         }
 
-        var designerContent = SourceFileReader.ReadAllText(pairing.DesignerFilePath!);
+        var designerContent = ReadSource(pairing.DesignerFilePath!);
         var resx = _resxReader.Read(pairing.ResxFilePath);
         var vendorBase = VendorBaseOf(pairing, allPairings, vendors);
         var walkResult = _designerSyntaxWalker.Walk(
@@ -1453,7 +1562,7 @@ public sealed class ConversionPipeline
         // Inline lambdas become named methods first, so the analysis below sees them as the
         // handlers they are - with the same rules, and the same report, as a hand-written one.
         var primarySource = pairing.PrimaryFilePath is { } primaryPath && File.Exists(primaryPath)
-            ? SourceFileReader.ReadAllText(primaryPath)
+            ? ReadSource(primaryPath)
             : null;
         var declaredMembers = DeclaredMemberNames(primarySource, pairing.ClassName);
 
@@ -1473,7 +1582,7 @@ public sealed class ConversionPipeline
 
         var lifted = InlineHandlerLifter.Lift(formModel, declaredMembers);
         var codeBehind = lifted.Count == 0 && overrides is null
-            ? _codeBehindAnalyzer.Analyze(pairing.PrimaryFilePath, formModel)
+            ? AnalyzeCodeBehind(pairing.PrimaryFilePath, formModel)
             : _codeBehindAnalyzer.Analyze(
                 lifted.Count == 0
                     ? primarySource!
@@ -1491,7 +1600,7 @@ public sealed class ConversionPipeline
         foreach (var basePairing in Enumerable.Reverse(bases))
         {
             codeBehind = codeBehind.WithInherited(
-                _codeBehindAnalyzer.Analyze(basePairing.PrimaryFilePath, formModel, basePairing.ClassName));
+                AnalyzeCodeBehind(basePairing.PrimaryFilePath, formModel, basePairing.ClassName));
         }
 
         var inheritanceWarnings = bases.Count == 0
@@ -1504,13 +1613,18 @@ public sealed class ConversionPipeline
                 + "itself - a later change to the base View will not reach it.",
             };
 
+        var keywordWarnings = keywordNames.Order(StringComparer.Ordinal)
+            .Select(k => $"'@{k}' in {pairing.ClassName} is renamed to '{KeywordIdentifierRenamer.RenamedFrom(k)}': a C# keyword "
+                + "cannot be an x:Name, which Avalonia's name generator turns into a field without its '@'.")
+            .ToList();
+
         return new ParsedArtifact(
             pairing,
             GetRelativeFolder(projectDirectory, pairing.DesignerFilePath!),
             formModel,
             codeBehind,
             resx,
-            [.. inheritanceWarnings, .. customControlWarnings, .. walkResult.Warnings, .. graphWarnings, .. paintLayerNotes]);
+            [.. inheritanceWarnings, .. keywordWarnings, .. customControlWarnings, .. walkResult.Warnings, .. graphWarnings, .. paintLayerNotes]);
     }
 
     /// <summary>

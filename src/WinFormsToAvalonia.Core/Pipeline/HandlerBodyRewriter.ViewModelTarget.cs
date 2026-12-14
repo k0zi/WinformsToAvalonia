@@ -18,22 +18,8 @@ public sealed partial class HandlerBodyRewriter
     private sealed class ViewModelTarget(
         IReadOnlyList<BoundPropertyPlan> boundProperties,
         FormModel formModel,
-        IReadOnlyDictionary<string, HelperCallInfo> promotedHelpers) : IRewriteTarget
+        IReadOnlyDictionary<string, HelperCallInfo> promotedHelpers) : RewriteTargetState, IRewriteTarget
     {
-        public ProjectStringResources ProjectStrings { get; set; } = ProjectStringResources.None;
-
-        public ProjectSettingsAccess ProjectSettings { get; set; } = ProjectSettingsAccess.None;
-
-        public LocalScope Locals { get; } = new();
-
-        public BoundMethodBody? Semantics { get; set; }
-
-        public RewriteRequirements Requirements { get; } = new();
-
-        public Dictionary<string, string> DialogSelections { get; } = new(StringComparer.Ordinal);
-
-        public Dictionary<string, string> DialogSeeds { get; } = new(StringComparer.Ordinal);
-
         public bool AllowsWindowApis => false;
 
         /// <summary>A promoted command cannot touch EventArgs at all, so nothing here is cancellable.</summary>

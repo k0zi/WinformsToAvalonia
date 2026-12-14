@@ -400,6 +400,13 @@ internal sealed class NeutralityChecker
 
             case ITypeSymbol type:
                 return IsUsableType(type);
+
+            // A lambda is part of the node being checked - every node inside it is checked in turn -
+            // yet the compiler files it under the Form's type, so it read as a Form member the View
+            // lacks and `list.Where(i => i > 0)` never passed. A *local function* stays refused: it
+            // can be called above its declaration, which a prefix rewrite may leave behind.
+            case IMethodSymbol { MethodKind: MethodKind.AnonymousFunction } lambda:
+                return IsUsableType(lambda.ReturnType) && lambda.Parameters.All(p => IsUsableType(p.Type));
         }
 
         if (IsOwnMember(symbol))

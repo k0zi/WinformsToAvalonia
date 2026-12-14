@@ -377,19 +377,26 @@ public sealed class FormMigrationPlanner
         // while that assignment stays a comment would turn every use of it into a
         // NullReferenceException - where it used to be an honest TODO. Such a field is dropped
         // and the plan settles again; each round drops at least one, so it terminates.
+        var viewContext = new ViewRewriteContext
+        {
+            Navigation = navigation,
+            DispatcherTimerFields = timerFields,
+            ComponentFields = componentFields,
+            ViewProperties = viewSurface.ByType,
+            TrayIconFields = trayIconFields,
+            Semantics = semantics,
+        };
         while (true)
         {
             promotedFieldNames = promotedFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
-            promotedHelpers = PlanHelpers(
-                codeBehind, formModel, navigation, timerFields, componentFields, promotedFieldNames, rewriter,
-                viewSurface.ByType, trayIconFields, semantics);
-            constructorRewrite = PlanConstructor(
-                codeBehind, formModel, navigation, timerFields, componentFields, promotedFieldNames, rewriter,
-                viewSurface.ByType, trayIconFields, semantics, promotedHelpers);
+            var fieldsContext = viewContext with { PromotedFields = promotedFieldNames };
+            promotedHelpers = PlanHelpers(codeBehind, formModel, fieldsContext, rewriter);
+            constructorRewrite = PlanConstructor(codeBehind, formModel, fieldsContext, rewriter, promotedHelpers);
 
             var remainder = constructorRewrite?.RemainingBody
                 ?? (codeBehind.ConstructorExtraStatements.Count > 0 ? string.Join("\n", codeBehind.ConstructorExtraStatements) : "");
-            var stranded = promotedFields.Where(f => f.IsSemantic && MentionsIdentifier(remainder, f.Name)).ToList();
+            var mentioned = IdentifiersIn(remainder);
+            var stranded = promotedFields.Where(f => f.IsSemantic && mentioned.Contains(f.Name)).ToList();
             if (stranded.Count == 0)
             {
                 break;
@@ -421,6 +428,17 @@ public sealed class FormMigrationPlanner
             .Select(c => c.FieldName)
             .Order(StringComparer.Ordinal)
             .ToList();
+
+        // Handlers see everything the helpers did, plus the helpers themselves and the collections
+        // a body may fill.
+        var handlerContext = viewContext with
+        {
+            PromotedFields = promotedFieldNames,
+            PromotedHelpers = helperCalls,
+            DataSourceBindings = dataSourceBindings,
+            ListViewRows = listViewRows,
+            CheckedLists = checkedLists,
+        };
         var rewrittenHandlers = SuppressConstructorWiringOnUnnamedControls(TunnelKeyboardEvents(ChainAfterCheckOnClickToggles(
                 ResolveDuplicateXamlAttributes(paintResolved, formModel, _controlMappings, warnings), checkOnClickToggles), formModel),
                 formModel, warnings)
@@ -431,9 +449,7 @@ public sealed class FormMigrationPlanner
                 : h with
                 {
                     Rewrite = rewriter.RewriteForView(
-                        h.OriginalBody, formModel, navigation, SignatureOf(h, codeBehind), timerFields, componentFields,
-                        helperCalls, promotedFieldNames, viewSurface.ByType, trayIconFields,
-                        dataSourceBindings, listViewRows, checkedLists, semantics, codeBehind.SourceMethodName(h.OriginalMethodName)),
+                        h.OriginalBody, formModel, handlerContext, SignatureOf(h, codeBehind), codeBehind.SourceMethodName(h.OriginalMethodName)),
                 })
             .ToList();
 
@@ -489,14 +505,8 @@ public sealed class FormMigrationPlanner
     private static RewrittenBody? PlanConstructor(
         CodeBehindModel codeBehind,
         FormModel formModel,
-        ViewNavigationContext navigation,
-        IReadOnlySet<string> timerFields,
-        IReadOnlySet<string> componentFields,
-        IReadOnlySet<string> promotedFields,
+        ViewRewriteContext context,
         HandlerBodyRewriter rewriter,
-        IReadOnlyDictionary<string, IReadOnlyList<ViewPropertyInfo>> viewProperties,
-        IReadOnlySet<string> trayIconFields,
-        SemanticClassScope? semantics,
         IReadOnlyList<PromotedHelperPlan> promotedHelpers)
     {
         if (codeBehind.ConstructorExtraStatements.Count == 0 || !codeBehind.ConstructorStatementsMovable)
@@ -512,8 +522,7 @@ public sealed class FormMigrationPlanner
             "void", "()", [], string.Join("\n", codeBehind.ConstructorExtraStatements), IsAsync: false);
 
         var rewrite = rewriter.RewriteForHelper(
-            signature, formModel, navigation, timerFields, componentFields, helperCalls, promotedFields,
-            viewProperties, trayIconFields, semantics: semantics, methodName: SemanticClassScope.ConstructorName);
+            signature, formModel, context with { PromotedHelpers = helperCalls }, SemanticClassScope.ConstructorName);
 
         return rewrite.MigratedStatements.Count == 0 || rewrite.RequiresAsync ? null : rewrite;
     }
@@ -530,11 +539,15 @@ public sealed class FormMigrationPlanner
         return [.. block.Statements.Select(s => s.ToString())];
     }
 
-    private static bool MentionsIdentifier(string code, string identifier) =>
-        code.Length > 0
-        && BodyBlock.Parse(code)
-            .DescendantTokens()
-            .Any(t => t.IsKind(SyntaxKind.IdentifierToken) && t.ValueText == identifier);
+    /// <summary>Every identifier the code names - parsed once, however many fields are asked about.</summary>
+    private static HashSet<string> IdentifiersIn(string code) =>
+        code.Length == 0
+            ? []
+            : BodyBlock.Parse(code)
+                .DescendantTokens()
+                .Where(t => t.IsKind(SyntaxKind.IdentifierToken))
+                .Select(t => t.ValueText)
+                .ToHashSet(StringComparer.Ordinal);
 
     /// <summary>
     /// A NotifyIcon whose icon never resolved has no TrayIcon to subscribe to.
@@ -1413,8 +1426,6 @@ public sealed class FormMigrationPlanner
         var navigation = new ViewNavigationContext(
             new Dictionary<string, FormViewInfo>(StringComparer.Ordinal),
             HostIsWindow: artifactKind != WinFormsArtifactKind.UserControl);
-        var nothing = new HashSet<string>(StringComparer.Ordinal);
-        var noHelpers = new Dictionary<string, HelperCallInfo>(StringComparer.Ordinal);
 
         var promoted = new List<PromotedPropertyPlan>();
 
@@ -1458,8 +1469,7 @@ public sealed class FormMigrationPlanner
                 body,
                 IsAsync: false);
 
-            var result = rewriter.RewriteForHelper(
-                signature, formModel, navigation, nothing, nothing, noHelpers, nothing);
+            var result = rewriter.RewriteForHelper(signature, formModel, new ViewRewriteContext { Navigation = navigation });
 
             // A property cannot be async, and a remainder has nowhere to go.
             if (result.RemainingBody.Length > 0 || result.RequiresAsync)
@@ -1496,14 +1506,8 @@ public sealed class FormMigrationPlanner
     private static List<PromotedHelperPlan> PlanHelpers(
         CodeBehindModel codeBehind,
         FormModel formModel,
-        ViewNavigationContext navigation,
-        IReadOnlySet<string> timerFields,
-        IReadOnlySet<string> componentFields,
-        IReadOnlySet<string> promotedFields,
-        HandlerBodyRewriter rewriter,
-        IReadOnlyDictionary<string, IReadOnlyList<ViewPropertyInfo>> viewProperties,
-        IReadOnlySet<string> trayIconFields,
-        SemanticClassScope? semantics)
+        ViewRewriteContext context,
+        HandlerBodyRewriter rewriter)
     {
         // The signature as the generated View declares it: as written for keyword types, or
         // rendered by the semantic model when every type in it is UI-neutral.
@@ -1526,7 +1530,7 @@ public sealed class FormMigrationPlanner
                     return true;
                 }
 
-                if (semantics is not null
+                if (context.Semantics is { } semantics
                     && !m.Signature!.ReturnTypeText.StartsWith("Task", StringComparison.Ordinal)
                     && semantics.TryRenderSignature(m.Name, out var returnType, out var parameters))
                 {
@@ -1550,8 +1554,7 @@ public sealed class FormMigrationPlanner
             {
                 var signature = candidate.Signature!;
                 var rewrite = rewriter.RewriteForHelper(
-                    signature, formModel, navigation, timerFields, componentFields, byName, promotedFields,
-                    viewProperties, trayIconFields, semantics: semantics, methodName: candidate.Name);
+                    signature, formModel, context with { PromotedHelpers = byName }, candidate.Name);
 
                 // An empty body is complete in the sense that matters: there is nothing left over.
                 if (rewrite.RemainingBody.Length > 0)

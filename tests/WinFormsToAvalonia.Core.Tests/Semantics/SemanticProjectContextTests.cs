@@ -160,6 +160,22 @@ public class SemanticProjectContextTests
     [InlineData("var c = new Customer { Id = 1 };", true, "var c = new App.Models.Customer { Id = 1 };")]
     // A local declared earlier in the same body is in scope.
     [InlineData("int x = 1; x = x + 1;", true, null)]
+    // A lambda and an extension method from an implicit namespace bind like any other call.
+    [InlineData("var n = new List<int>().Where(i => i > 0).Count();", true, "var n = new List<int>().Where(i => i > 0).Count();")]
+    // A lambda's body is judged node by node like the rest: a carried field inside it is fine, the
+    // handler's own parameter is not.
+    [InlineData("var n = new List<int>().Count(i => i > counter);", true, null)]
+    [InlineData("var f = new Func<object>(() => sender);", false, null)]
+    // A local function can be called above its declaration, which a prefix rewrite may leave out.
+    [InlineData("int Twice(int v) => v * 2; var x = Twice(2);", false, null)]
+    // WinForms is not referenced at all, so its names bind to nothing.
+    [InlineData("MessageBox.Show(\"x\");", false, null)]
+    // System.Drawing is part of the BCL and binds - and still means something Avalonia spells differently.
+    [InlineData("var c = System.Drawing.Color.Red;", false, null)]
+    [InlineData("var p = new System.Drawing.Point(1, 2);", false, null)]
+    // [Obsolete] and Windows-only members bind too, and would each be a warning in the generated project.
+    [InlineData("var e = System.Text.Encoding.UTF7;", false, null)]
+    [InlineData("Console.Beep(440, 100);", false, null)]
     public void BoundBody_PassesThroughOnlyWhatIsUiNeutral(string body, bool expected, string? expectedText)
     {
         using var fixture = TempProjectFixture.Create();

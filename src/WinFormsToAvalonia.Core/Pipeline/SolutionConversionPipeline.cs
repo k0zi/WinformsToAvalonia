@@ -57,7 +57,11 @@ public sealed class SolutionConversionPipeline
         _log = log ?? ConversionLog.None;
     }
 
-    public SolutionConversionResult Run(ConversionOptions options)
+    /// <param name="cancellationToken">
+    /// Stops before the next project. The projects already converted stay on disk, complete with
+    /// their manifests - only the solution file, which would list the missing ones, is not written.
+    /// </param>
+    public SolutionConversionResult Run(ConversionOptions options, CancellationToken cancellationToken = default)
     {
         _log.Stage($"Reading {Path.GetFileName(options.SourceProjectPath)}");
         var projectPaths = SolutionReader.ReadProjectPaths(options.SourceProjectPath);
@@ -101,6 +105,7 @@ public sealed class SolutionConversionPipeline
 
         foreach (var projectPath in projectPaths)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!File.Exists(projectPath))
             {
                 skipped.Add(new SkippedProject(projectPath, "the solution lists it, but the file is not there"));
@@ -125,7 +130,8 @@ public sealed class SolutionConversionPipeline
                         OutputDirectory = outputDirectory,
                     },
                     BuildContext(
-                        projectPath, outputDirectory, outputDirectories, userControlsByProject, options.WithWeb));
+                        projectPath, outputDirectory, outputDirectories, userControlsByProject, options.WithWeb),
+                    cancellationToken);
 
                 converted.Add(new ConvertedProject(projectPath, outputDirectory, result));
             }

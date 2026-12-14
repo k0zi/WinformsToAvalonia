@@ -135,7 +135,9 @@ dotnet tool install --global --add-source ./artifacts WinFormsToAvalonia
 The output folder may not be inside the source project's folder - an SDK-style project would compile
 the generated files as its own. Exit codes: `0` success, `1` nothing to convert or invalid arguments,
 `2` a solution in which at least one project failed to convert, `3` an unexpected error (`--trace`
-prints its stack trace).
+prints its stack trace), `130` cancelled with Ctrl+C. Ctrl+C stops at the next safe point and never
+in the middle of writing the output, so a folder is either fully updated or left as it was; a
+second Ctrl+C ends the process at once.
 
 ## Example
 

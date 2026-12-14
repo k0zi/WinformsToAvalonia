@@ -32,19 +32,28 @@ public sealed class ConvertCommand : Command<ConvertCommandSettings>
             SourceFileReader.FallbackEncoding = SourceFileReader.ResolveEncoding(settings.SourceEncoding);
         }
 
+        // Both only decide what happens to files already on disk, and a dry run touches none - said,
+        // so a "preview" of a prune is not mistaken for one that found nothing to delete.
+        if (settings.DryRun && (settings.Prune || settings.OverwriteAll))
+        {
+            var ignored = string.Join(" and ", new[] { settings.Prune ? "--prune" : null, settings.OverwriteAll ? "--overwrite-all" : null }
+                .OfType<string>());
+            AnsiConsole.MarkupLine($"[yellow]Note:[/] {ignored} {(settings.Prune && settings.OverwriteAll ? "have" : "has")} no effect with --dry-run, which writes and deletes nothing.");
+        }
+
         var log = new ConversionLogRenderer(
             AnsiConsole.Console,
             settings.Trace ? ConversionLogLevel.Trace : settings.Verbose ? ConversionLogLevel.Detail : null);
 
         if (SolutionReader.IsSolutionPath(settings.Source))
         {
-            return ConvertSolution(settings, options, log);
+            return ConvertSolution(settings, options, log, cancellationToken);
         }
 
         ConversionRunResult result;
         try
         {
-            result = log.Run("Converting...", l => new ConversionPipeline(l).Run(options));
+            result = log.Run("Converting...", l => new ConversionPipeline(l).Run(options, cancellationToken: cancellationToken));
         }
         catch (UserMappingsException ex)
         {
@@ -106,12 +115,13 @@ public sealed class ConvertCommand : Command<ConvertCommandSettings>
     /// Every WinForms project the solution lists, each through the ordinary single-project
     /// pipeline, into one output solution.
     /// </summary>
-    private static int ConvertSolution(ConvertCommandSettings settings, ConversionOptions options, ConversionLogRenderer log)
+    private static int ConvertSolution(
+        ConvertCommandSettings settings, ConversionOptions options, ConversionLogRenderer log, CancellationToken cancellationToken)
     {
         SolutionConversionResult solution;
         try
         {
-            solution = log.Run("Converting solution...", l => new SolutionConversionPipeline(l).Run(options));
+            solution = log.Run("Converting solution...", l => new SolutionConversionPipeline(l).Run(options, cancellationToken));
         }
         catch (UserMappingsException ex)
         {
